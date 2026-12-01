@@ -95,24 +95,37 @@ def main():
     ap.add_argument('--mb-root', default=None, help='run tree with base MotionBERT {cam}_betas.npz, for the check')
     ap.add_argument('--min-keypoints', type=int, default=12, help='frame_ok: keypoints the fit had on the frame')
     ap.add_argument('--max-residual-mm', type=float, default=30.0, help="frame_ok: the fit's median keypoint miss")
+    ap.add_argument('--rep-list', default=None, help='v5_rep_list.py JSON: these reps, each with its own gt3d folder and '
+                                                     'source label (seq_source); fits from {root}/{set}/{pgt_name}')
+    ap.add_argument('--pgt-name', default='PseudoGT', help='with --rep-list: fit folder name (e.g. PseudoGT_v5)')
+    ap.add_argument('--gt3d', default='GT3D', help='GT3D folder name for --pgt / --split modes')
     ap.add_argument('--out', required=True)
     args = ap.parse_args()
-    if not (args.pgt or args.split):
-        raise SystemExit('give --pgt (prototype fits) or --split')
+    if not (args.pgt or args.split or args.rep_list):
+        raise SystemExit('give --pgt (prototype fits), --split or --rep-list')
     sp = json.load(open(args.splits_json))
 
-    fits = find_fits(args.pgt, args.split, args.root, args.splits_json, args.sets.split(','))
+    if args.rep_list:
+        fits, missing = [], []
+        for e in json.load(open(args.rep_list)):
+            p = os.path.join(args.root, e['set'], args.pgt_name, e['subject'], f"{e['rep']}.npz")
+            (fits if os.path.exists(p) else missing).append((e['rep'], p, e['gt3d'], e['source']))
+        if missing:
+            print(f'{len(missing)} listed reps have no fit yet (left out): {", ".join(m[0] for m in missing[:10])}')
+    else:
+        fits = [(r, p, args.gt3d, 'gated') for r, p in
+                find_fits(args.pgt, args.split, args.root, args.splits_json, args.sets.split(','))]
     print(f'{len(fits)} fitted reps')
     seq = {k: [] for k in ('rep', 'subject', 'cam', 'split', 'start', 'len', 'shape', 'offsets_rest_mm',
-                           'proj_px', 'orient_deg', 'rootonly_mm')}
+                           'proj_px', 'orient_deg', 'rootonly_mm', 'source')}
     fr = {k: [] for k in ('x2d_raw', 'x2d', 'pose', 'obs_swing', 'obs_full', 'frame_ok', 'frame_residual_mm',
                           'x3d_body25', 'loo3d', 'loo_ok', 'fit3d')}
     smpl_cache = {}
     n = 0
-    for rep, path in fits:
+    for rep, path, gt3d, source in fits:
         f = np.load(path, allow_pickle=True)
         u = rep[:4]
-        z = np.load(os.path.join(args.root, u[0], 'GT3D', u, f'{rep}.npz'))
+        z = np.load(os.path.join(args.root, u[0], gt3d, u, f'{rep}.npz'))
         R, t, K = z['R_world_to_cam'], z['t_world_to_cam'], z['K_1080']
         T = len(f['root'])
         Rroot1 = Rotation.from_rotvec(f['root']).as_matrix()                      # (T,3,3) camera 1
@@ -137,7 +150,7 @@ def main():
         # observed masks recomputed with pseudo_gt.OBSERVE as it stands (global segment orientation), not read from
         # the fit: fits made before 2026-11-17's change hold the local-rotation version.  The keypoints the fit
         # used are the finite entries of its residual_mm.
-        Xb, _ = PG.load_rep(os.path.join(args.root, u[0], 'GT3D'), rep)       # gated BODY_25, camera 1, m
+        Xb, _ = PG.load_rep(os.path.join(args.root, u[0], gt3d), rep)       # gated BODY_25, camera 1, m
         used = np.isfinite(f['residual_mm'])
         Xb[~used] = np.nan
         obs_swing, obs_full = PG.observed_mask(Xb, joints(f['root'], f['pose']), int(f['gap_frames']))
@@ -171,6 +184,7 @@ def main():
             seq['subject'].append(u)
             seq['cam'].append(str(cam))
             seq['split'].append(split_of(u, sp))
+            seq['source'].append(source)
             seq['start'].append(n)
             seq['len'].append(T)
             seq['shape'].append(shape.astype(np.float32))

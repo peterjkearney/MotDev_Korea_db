@@ -130,6 +130,8 @@ def main():
                          "released ones -- smoke test: Korea batches in train-mode BN doubled the keypoint error "
                          "before any update, 131 vs 64 mm)")
     ap.add_argument('--max-proj-px', type=float, default=15.0)
+    ap.add_argument('--exclude-source', default='', help="comma list of seq_source labels left out of TRAINING, e.g. "
+                                                          "'kept' (viewer-kept reps); dev is never filtered")
     ap.add_argument('--workers', type=int, default=2)
     ap.add_argument('--dev-batches', type=int, default=0, help='0 = all of dev')
     ap.add_argument('--mix-val-batches', type=int, default=20)
@@ -157,12 +159,16 @@ def main():
     if opts.smoke:
         seqs = np.arange(6)
         opts.epochs = 2
-    tr = KoreaClips(opts.train, opts.clip_len, opts.stride, flip=not opts.no_flip, max_proj_px=opts.max_proj_px, seqs=seqs)
+    tr = KoreaClips(opts.train, opts.clip_len, opts.stride, flip=not opts.no_flip, max_proj_px=opts.max_proj_px, seqs=seqs,
+                    exclude_source=[x for x in opts.exclude_source.split(',') if x])
     dv = KoreaClips(opts.dev, opts.clip_len, opts.clip_len, flip=False, max_proj_px=1e9, min_ok_frac=0.0,
                     seqs=seqs)
     kw = dict(num_workers=opts.workers, pin_memory=dev == 'cuda')
     tl = DataLoader(tr, batch_size=opts.batch_size, shuffle=True, drop_last=True, **kw)
     dl = DataLoader(dv, batch_size=opts.batch_size, shuffle=False, **kw)
+    print(f'Korea train sources: ' + ', '.join(f'{k} {int((tr.seq_source[tr.seqs] == k).sum())}'
+                                               for k in sorted(set(tr.seq_source[tr.seqs])))
+          + (f' ({tr.n_dropped_source} sequences excluded: {opts.exclude_source})' if opts.exclude_source else ''))
     print(f'Korea train: {len(tr.seqs)} sequences ({tr.n_dropped_proj} dropped, projection > {opts.max_proj_px} px), '
           f'{len(tr)} clips, {len(tl)} batches/epoch | dev {len(dv.seqs)} sequences, {len(dv)} clips | {dev}', flush=True)
 

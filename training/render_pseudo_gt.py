@@ -52,6 +52,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--fit', required=True, help="pseudo_gt.py output ({rep}_lam{x}.npz)")
     ap.add_argument('--root', default=PG.KORE_ROOT)
+    ap.add_argument('--gt3d', default='GT3D', help="GT3D folder name under {root}/{set} (e.g. GT3D_v5)")
     ap.add_argument('--azimuth', default='90', help='comma list of orbit angles (deg) for the extra panels')
     ap.add_argument('--panel', default='480x600')
     ap.add_argument('--fps', type=float, default=15.0)
@@ -62,7 +63,7 @@ def main():
     f = np.load(args.fit, allow_pickle=True)
     stub = os.path.basename(args.fit).rsplit('_lam', 1)[0]
     tag = os.path.basename(args.fit)[:-4]
-    X, z = PG.load_rep(os.path.join(args.root, stub[0], 'GT3D'), stub)
+    X, z = PG.load_rep(os.path.join(args.root, stub[0], args.gt3d), stub)
     Xall = z['X_body25_cam'][0].astype(float)
     Xall[~z['valid_body25']] = np.nan                       # what GT3D triangulated, before the bone gate
     smpl = MiniSMPL(f['shape'], full=True)

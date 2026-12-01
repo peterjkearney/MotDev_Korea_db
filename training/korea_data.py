@@ -44,7 +44,8 @@ def flip_pose(p):
 
 
 class KoreaClips(Dataset):
-    def __init__(self, npz, clip_len=16, stride=8, flip=False, max_proj_px=15.0, min_ok_frac=0.5, seqs=None):
+    def __init__(self, npz, clip_len=16, stride=8, flip=False, max_proj_px=15.0, min_ok_frac=0.5, seqs=None,
+                 exclude_source=()):
         d = np.load(npz)
         self.clip_len, self.flip = clip_len, flip
         self.x2d = d['x2d']
@@ -61,6 +62,11 @@ class KoreaClips(Dataset):
         keep = ~(d['seq_proj_px'] > max_proj_px)                                     # NaN (no check) kept
         if seqs is not None:
             keep &= np.isin(np.arange(len(keep)), seqs)
+        # seq_source (build_dataset --rep-list): 'gated' = passed every GT3D gate, 'kept' = rejected but kept in the
+        # viewer.  Datasets built before the label have none: every sequence counts as gated.
+        self.seq_source = d['seq_source'] if 'seq_source' in d.files else np.full(len(keep), 'gated')
+        self.n_dropped_source = int((keep & np.isin(self.seq_source, list(exclude_source))).sum())
+        keep &= ~np.isin(self.seq_source, list(exclude_source))
         self.seqs = np.where(keep)[0]
         self.n_dropped_proj = int((d['seq_proj_px'] > max_proj_px).sum())
         self.clips = []

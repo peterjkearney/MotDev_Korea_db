@@ -268,7 +268,7 @@ def score(model, names, X, z, gap=1):
                 acc_fit=float(np.nanmedian(acc_fit)), acc_tri=float(np.nanmedian(acc_tri)), H=H)
 
 
-def split_reps(root, splits_path, sets, split_names, fits):
+def split_reps(root, splits_path, sets, split_names, fits, gt3d='GT3D'):
     """(set, subject, rep) for every usable rep of the subjects in the named splits that have a fit_v3 body."""
     sp = json.load(open(splits_path))
     out, no_body = [], []
@@ -281,7 +281,7 @@ def split_reps(root, splits_path, sets, split_names, fits):
                 continue
             # the session summary lists the usable (and saved) reps: opening every rep file instead to read its
             # flag costs minutes on a Drive mount (checked: identical lists on all B/C sessions, 2026-11-17)
-            summ = os.path.join(root, st, 'GT3D', u, 'session_summary.json')
+            summ = os.path.join(root, st, gt3d, u, 'session_summary.json')
             if not os.path.exists(summ):
                 continue
             d = json.load(open(summ))
@@ -323,6 +323,10 @@ def main():
     ap.add_argument('--sets', default='B,C', help='full mode: Korea sets')
     ap.add_argument('--splits-json', default=os.path.join(_ROOT, 'pipeline', 'datasets', 'korea', 'splits.json'))
     ap.add_argument('--root', default=KORE_ROOT, help='holds {set}/GT3D/')
+    ap.add_argument('--gt3d', default='GT3D', help='GT3D folder name under {root}/{set} (e.g. GT3D_v5)')
+    ap.add_argument('--rep-list', default=None, help='full mode from a v5_rep_list.py JSON (each rep carries its own '
+                                                     'gt3d folder) instead of --split')
+    ap.add_argument('--pgt-name', default='PseudoGT', help='output folder name under {out_root}/{set} (e.g. PseudoGT_v5)')
     ap.add_argument('--out-root', default=None, help='full mode: writes {out_root}/{set}/PseudoGT/{subject}/{rep}.npz '
                                                      '(default --root)')
     ap.add_argument('--fits', default=os.path.join(_ROOT, 'analysis', 'joint_calib', 'out', 'fit_v3'))
@@ -340,34 +344,39 @@ def main():
     ap.add_argument('--threads', type=int, default=0)
     ap.add_argument('--out-dir', default=None, help='prototype mode: output folder')
     args = ap.parse_args()
-    if bool(args.reps) == bool(args.split):
-        raise SystemExit('give --reps (prototype) or --split (full run)')
+    if bool(args.reps) + bool(args.split) + bool(args.rep_list) != 1:
+        raise SystemExit('give --reps (prototype), --split or --rep-list (full run)')
     torch.set_num_threads(args.threads or max(1, os.cpu_count() - 1))
 
-    if args.split:
+    if args.split or args.rep_list:
         if ',' in args.lam_smooth:
             raise SystemExit('full mode takes one --lam-smooth value')
-        jobs, no_body = split_reps(args.root, args.splits_json, args.sets.split(','), args.split.split(','), args.fits)
+        if args.rep_list:
+            jobs, no_body = [(e['set'], e['subject'], e['rep'], e['gt3d']) for e in json.load(open(args.rep_list))], []
+        else:
+            jobs, no_body = split_reps(args.root, args.splits_json, args.sets.split(','), args.split.split(','),
+                                       args.fits, args.gt3d)
+            jobs = [(st, u, r, args.gt3d) for st, u, r in jobs]
         out_root = args.out_root or args.root
-        jobs = [(st, u, r, os.path.join(out_root, st, 'PseudoGT', u, f'{r}.npz')) for st, u, r in jobs]
+        jobs = [(st, u, r, os.path.join(out_root, st, args.pgt_name, u, f'{r}.npz'), g) for st, u, r, g in jobs]
         if args.shard:
             k, n = (int(x) for x in args.shard.split('/'))
             jobs = jobs[k::n]
         todo = [j for j in jobs if args.no_skip_done or not os.path.exists(j[3])]
-        print(f'{len(jobs)} reps ({args.split}, sets {args.sets}{", shard " + args.shard if args.shard else ""}), '
+        print(f'{len(jobs)} reps ({args.split or args.rep_list}, sets {args.sets}{", shard " + args.shard if args.shard else ""}), '
               f'{len(jobs) - len(todo)} already done, {len(todo)} to fit; no fit_v3 body (skipped): '
               f'{", ".join(no_body) or "none"}', flush=True)
         if args.dry_run:
-            for st, u, r, p in todo:
-                print(f'  {r} -> {p}')
+            for st, u, r, p, g in todo:
+                print(f'  {r} ({g}) -> {p}')
             return
         lam, lam_rot = (float(x) for x in (args.lam_smooth.split(':') + ['0'])[:2])
         a = types.SimpleNamespace(**{**vars(args), 'lam_smooth': lam, 'lam_smooth_rot': lam_rot})
         a0 = types.SimpleNamespace(**{**vars(args), 'lam_smooth': 0.0, 'lam_smooth_rot': 0.0})
         t_all, n_frames = time.time(), 0
-        for i, (st, u, rep, path) in enumerate(todo, 1):
+        for i, (st, u, rep, path, g) in enumerate(todo, 1):
             try:
-                X, z = load_rep(os.path.join(args.root, st, 'GT3D'), rep)
+                X, z = load_rep(os.path.join(args.root, st, g), rep)
                 fit = np.load(os.path.join(args.fits, f'{u}.npz'), allow_pickle=True)
                 base, names, secs = fit_rep(X, fit, a0, lambda m: None)
                 model = base
@@ -378,7 +387,7 @@ def main():
                 s = score(model, names, X, z, args.gap_frames)
                 save_fit(path, model, fit, s, args, a, secs, dict(subject=u, rep=rep, fit_file=f'{u}.npz'))
                 row = summary_row(rep, args.lam_smooth, s, secs)
-                log = os.path.join(out_root, st, 'PseudoGT', '_log', f'shard{(args.shard or "0/1").replace("/", "of")}.jsonl')
+                log = os.path.join(out_root, st, args.pgt_name, '_log', f'shard{(args.shard or "0/1").replace("/", "of")}.jsonl')
                 os.makedirs(os.path.dirname(log), exist_ok=True)
                 with open(log, 'a') as f:
                     f.write(json.dumps(row) + '\n')
@@ -393,7 +402,7 @@ def main():
 
     rows = []
     for rep in args.reps.split(','):
-        X, z = load_rep(os.path.join(args.root, rep[0], 'GT3D'), rep)
+        X, z = load_rep(os.path.join(args.root, rep[0], args.gt3d), rep)
         fit = np.load(os.path.join(args.fits, f'{rep[:4]}.npz'), allow_pickle=True)
         print(f'{rep}: {len(X)} frames, fit_v3 body {rep[:4]} (median residual there '
               f'{np.median(fit["residual_mm"]):.0f} mm)', flush=True)
