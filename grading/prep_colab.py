@@ -43,7 +43,8 @@ DRIVE_GT3D="/content/drive/MyDrive/MotorDevelopment/Data/Korea/@SET0@/@GT3D@"
 export MB_DIR="/content/drive/MyDrive/MotorDevelopment/MotionBERT"
 export MODELS_DIR="/content/drive/MyDrive/MotorDevelopment/models"
 RUNS="/content/drive/MyDrive/MotorDevelopment/MovementGrading"
-REPO=/content/Korea_db                # the repo checkout
+REPO=${REPO:-/content/MotDev_Korea_db}   # the repo checkout (the GitHub repo name)
+[ -d $REPO/pipeline ] || { echo "no repo at $REPO -- clone it there or set REPO"; exit 1; }
 FT_CKPT=""                            # e.g. .../finetune_runs/v5_kept/best.bin ; empty = skip the fine-tuned run
 BATCH=1024                            # step_2a windows per forward pass; lower it if the GPU runs out of memory
 DEVICE=""                             # step_4b: cuda | cpu ; empty = time one rep on each and take the faster
