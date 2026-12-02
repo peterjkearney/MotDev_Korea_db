@@ -94,23 +94,77 @@ def load_ckpt(model, path, dev='cpu'):
     return ck.get('epoch')
 
 
+def procrustes_batched(P, Q, w):
+    """korea_loss.procrustes_err for every frame at once: per-frame mean error after the best similarity transform
+    of P onto Q over the joints w (frames with < 4 joints -> NaN).  P, Q (M,J,3), w (M,J) bool."""
+    wf = w.to(P.dtype)[..., None]
+    n = wf.sum(1).clamp(min=1)
+    p0 = (P - (P * wf).sum(1, keepdim=True) / n[:, None]) * wf
+    q0 = (Q - (Q * wf).sum(1, keepdim=True) / n[:, None]) * wf
+    U, S, Vt = torch.linalg.svd(p0.transpose(1, 2) @ q0)
+    d = torch.sign(torch.det(U @ Vt))
+    D = torch.ones_like(S)
+    D[:, 2] = d
+    Rm = U @ (D[..., None] * Vt)
+    sc = (S * D).sum(1) / (p0 ** 2).sum((1, 2)).clamp(min=1e-12)
+    e = (sc[:, None, None] * p0 @ Rm - q0).norm(dim=-1)
+    err = (e * w).sum(1) / w.sum(1).clamp(min=1)
+    return torch.where(w.sum(1) >= 4, err, torch.full_like(err, float('nan')))
+
+
+def per_clip_metrics(theta, gt, body, eval_mask):
+    """korea_loss.korea_metrics with the sums kept per clip: {metric: (sum (N,), count (N,))}.  Same masks and
+    formulas, batched (no per-clip or per-frame Python loop)."""
+    from korea_loss import pose_body, h36m_from_kp, MID
+    N, T = theta.shape[:2]
+    kp_p, G_p, ax = pose_body(body, theta[..., :72].reshape(N, T, 24, 3), gt)
+    kp_t, G_t, _ = pose_body(body, gt['pose'], gt)
+    ok = gt['ok'].reshape(-1).bool()
+    km = gt['kp_mask'].reshape(-1, 25) & ok[:, None]
+    mid_ok = km[:, MID].clone()
+    km[:, MID] = False
+    out = {}
+
+    def put(k, E, M):                                 # E, M (N*T, J): per-clip masked sum and count
+        M = M.reshape(N, -1)
+        E = torch.where(M, E.reshape(N, -1), torch.zeros((), device=E.device, dtype=E.dtype))
+        out[k] = (E.sum(1), M.sum(1))
+    put('kp', (kp_p - kp_t).norm(dim=-1) * 1000.0, km)
+    tri = gt['tri'].reshape(-1, 25, 3)
+    put('kp_tri', (kp_p - (tri - tri[:, MID:MID + 1])).norm(dim=-1) * 1000.0, km & mid_ok[:, None])
+    H = h36m_from_kp(kp_p)
+    L = gt['loo3d'].reshape(-1, 17, 3)
+    lm = gt['loo_ok'].reshape(-1, 17).bool() & ok[:, None] & eval_mask[None]
+    lm &= gt['loo_ok'].reshape(-1, 17)[:, :1].bool()
+    put('loo', ((H - H[:, :1]) - (L - L[:, :1])).norm(dim=-1) * 1000.0, lm)
+    pa = procrustes_batched(H, L, lm) * 1000.0                      # per frame
+    put('loo_pa', torch.nan_to_num(pa)[:, None], torch.isfinite(pa)[:, None])
+    full = gt['obs_full'].reshape(-1, 24).bool() & ok[:, None]
+    tr = (G_p.transpose(-1, -2) @ G_t).diagonal(dim1=-2, dim2=-1).sum(-1)
+    put('rot_deg', torch.rad2deg(torch.arccos(((tr - 1) / 2).clamp(-1, 1))), full)
+    sw = gt['obs_swing'].reshape(-1, 24).bool() & ok[:, None]
+    d_p = (G_p @ ax[..., None])[..., 0]
+    d_t = (G_t @ ax[..., None])[..., 0]
+    put('dir_deg', torch.rad2deg(torch.arccos((d_p * d_t).sum(-1).clamp(-1, 1))), sw)
+    return out
+
+
 @torch.no_grad()
-def score(model, body, ds, dev='cpu', batch=32, workers=0):
+def score(model, body, ds, dev='cpu', batch=128, workers=0):
     """{metric: (sum per sequence, count per sequence)} over every clip of ds, indexed by the file's sequence id."""
     n = len(ds.seq_start)
     S = {k: np.zeros(n) for k in METRICS}
     N = {k: np.zeros(n) for k in METRICS}
     mask = ft.EVAL_JOINTS.to(dev)
-    for x, gt in DataLoader(ds, batch_size=batch, shuffle=False, num_workers=workers):
-        gt = {k: v.to(dev) for k, v in gt.items()}
-        theta = model(x.to(dev))[0]['theta']
-        for j in range(len(x)):
-            g = {k: v[j:j + 1] for k, v in gt.items()}
-            m = korea_metrics([{'theta': theta[j:j + 1]}], g, body, mask)
-            s = int(gt['seq'][j])
-            for k in METRICS:
-                S[k][s] += m[k][0]
-                N[k][s] += m[k][1]
+    for x, gt in DataLoader(ds, batch_size=batch, shuffle=False, num_workers=workers,
+                            pin_memory=str(dev).startswith('cuda')):
+        gt = {k: v.to(dev, non_blocking=True) for k, v in gt.items()}
+        theta = model(x.to(dev, non_blocking=True))[0]['theta']
+        m = per_clip_metrics(theta, gt, body, mask)
+        seq = gt['seq'].cpu().numpy()
+        for k in METRICS:
+            np.add.at(S[k], seq, m[k][0].double().cpu().numpy())
+            np.add.at(N[k], seq, m[k][1].double().cpu().numpy())
     return S, N
 
 
@@ -184,6 +238,7 @@ def main():
                     help='scoring is GPU work: ~10 s per 32 clips on a 4-core CPU, ~75 min per checkpoint')
     ap.add_argument('--limit', type=int, default=0, help='test mode: only the first N dev / sample sequences')
     ap.add_argument('--workers', type=int, default=2)
+    ap.add_argument('--batch', type=int, default=128, help='clips per forward pass (GPU memory permitting)')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     torch.set_num_threads(a.threads or max(1, os.cpu_count() - 1))
@@ -259,8 +314,10 @@ def main():
             return {k: z['S_' + k] for k in METRICS}, {k: z['N_' + k] for k in METRICS}
         t = time.time()
         load_ckpt(model, ckpt_path, a.device)
-        S, N = score(model, body, ds, a.device, workers=a.workers)
-        np.savez(p, **{f'S_{k}': v for k, v in S.items()}, **{f'N_{k}': v for k, v in N.items()})
+        S, N = score(model, body, ds, a.device, batch=a.batch, workers=a.workers)
+        tmp = p[:-4] + '.tmp.npz'                                     # write then rename: a kill never leaves half a file
+        np.savez(tmp, **{f'S_{k}': v for k, v in S.items()}, **{f'N_{k}': v for k, v in N.items()})
+        os.replace(tmp, p)
         print(f'  scored {tag}: {len(ds)} clips, {time.time() - t:.0f}s', flush=True)
         return S, N
 
