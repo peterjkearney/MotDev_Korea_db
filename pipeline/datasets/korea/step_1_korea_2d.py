@@ -56,7 +56,7 @@ import numpy as np
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))   # pipeline/: config, utils
 
-from config import OUT_DIR as _OUT_DIR, twod_path as _twod_path, tri_target_path as _tri_path, require_out_dir
+from config import OUT_DIR as _OUT_DIR, twod_path as _twod_path, tri_target_path as _tri_path, require_out_dir, save_npz
 from utils.calibration import save_calib
 from utils.openpose import H36M_NAMES, body25_to_h36m_2d
 
@@ -181,7 +181,7 @@ def main():
                 # source_frame_idx indexes the aligned rows (what the target uses);
                 # video_frame_idx is the frame of the (sync-offset) source video.
                 os.makedirs(os.path.dirname(_twod_path(sub, stub, 'openpose', cam)), exist_ok=True)
-                np.savez(_twod_path(sub, stub, 'openpose', cam),
+                save_npz(_twod_path(sub, stub, 'openpose', cam),
                          h36m_2d=d['h36m_2d'][c].astype(np.float32), body25_2d=body25,
                          source_frame_idx=np.arange(T), video=str(d['video_path'][c]),
                          video_frame_idx=d['video_frame_idx'][c],
@@ -234,7 +234,7 @@ def main():
                     assert np.abs(back[m] - ref[m]).max() < 1e-4, 'calib/target frame mismatch'
 
             os.makedirs(os.path.dirname(_tri_path(sub, stub)), exist_ok=True)
-            np.savez(_tri_path(sub, stub),
+            save_npz(_tri_path(sub, stub),
                      kps3d=X3.astype(np.float32), kps3d_loo=loo, cameras=np.array(cams),
                      source_frame_idx=np.arange(T), fps=fps, units=np.array('mm'),
                      valid_joint_mask=np.array([n not in EVAL_EXCLUDE for n in H36M_NAMES]),

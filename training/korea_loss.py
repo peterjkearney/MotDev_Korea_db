@@ -100,21 +100,25 @@ def h36m_from_kp(kp):
 
 
 def procrustes_err(P, Q, w):
-    """mean distance after the best similarity transform of P onto Q, per frame; P,Q (M,J,3), w (M,J) bool."""
-    errs = []
-    for p, q, m in zip(P, Q, w):
-        if m.sum() < 4:
-            continue
-        p, q = p[m], q[m]
-        mp, mq = p.mean(0), q.mean(0)
-        p0, q0 = p - mp, q - mq
-        U, S, Vt = torch.linalg.svd(p0.T @ q0)
-        d = torch.sign(torch.det(U @ Vt))
-        D = torch.diag(torch.tensor([1.0, 1.0, float(d)], device=P.device))
-        Rm = U @ D @ Vt
-        s = (S * torch.diag(D)).sum() / (p0 ** 2).sum()
-        errs.append(((s * p0 @ Rm) - q0).norm(dim=-1).mean())
-    return torch.stack(errs) if errs else torch.zeros(0)
+    """mean distance after the best similarity transform of P onto Q, per frame; P,Q (M,J,3), w (M,J) bool.
+    Frames with < 4 joints are left out.  Batched over frames (one SVD call), same result as a per-frame loop."""
+    w = w.bool()
+    keep = w.sum(1) >= 4
+    if not keep.any():
+        return torch.zeros(0, device=P.device)
+    P, Q, w = P[keep], Q[keep], w[keep]
+    wf = w.to(P.dtype)[..., None]
+    n = wf.sum(1)
+    p0 = (P - (P * wf).sum(1, keepdim=True) / n[:, None]) * wf
+    q0 = (Q - (Q * wf).sum(1, keepdim=True) / n[:, None]) * wf
+    U, S, Vt = torch.linalg.svd(p0.transpose(1, 2) @ q0)
+    d = torch.sign(torch.det(U @ Vt))
+    D = torch.ones_like(S)
+    D[:, 2] = d
+    Rm = U @ (D[..., None] * Vt)
+    sc = (S * D).sum(1) / (p0 ** 2).sum((1, 2))
+    e = (sc[:, None, None] * p0 @ Rm - q0).norm(dim=-1)
+    return (e * w).sum(1) / w.sum(1)
 
 
 @torch.no_grad()

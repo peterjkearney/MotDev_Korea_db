@@ -46,7 +46,7 @@ import torch
 from scipy.spatial.transform import Rotation as _Rot
 
 _SCRIPT_DIR     = os.path.dirname(os.path.abspath(__file__))
-from config import DETECTORS, twod_path as _twod_path, betas_path as _betas_path, require_out_dir, OUT_DIR as _OUT_DIR, find_cameras
+from config import DETECTORS, twod_path as _twod_path, betas_path as _betas_path, require_out_dir, OUT_DIR as _OUT_DIR, find_cameras, save_npz
 from config import MB_DIR as _MB_DIR      # resolved in config.py; ../MotionBERT no longer holds here
 
 from config import require_motionbert
@@ -89,7 +89,7 @@ def run_backbone(model, batch, clip_len, device):
     else:
         feat = model.backbone.get_representation(batch)
     feat = feat.reshape(batch.shape[0], clip_len, model.feat_J, -1)
-    return feat[:, clip_len // 2 : clip_len // 2 + 1, :, :]
+    return feat[:, clip_len // 2 : clip_len // 2 + 1, :, :]          # (N, 1, J, C): the centre frame of each window
 
 
 def stored_flip(path):
@@ -99,11 +99,12 @@ def stored_flip(path):
 
 
 def mean_rotation(R):
-    """(K,24,3,3) -> (24,3,3): the chordal mean -- the average matrix projected back onto the rotations (SVD)."""
+    """(K,...,3,3) -> (...,3,3): the chordal mean over the first axis -- the average matrix projected back onto
+    the rotations (SVD)."""
     U, _, Vt = np.linalg.svd(R.mean(0))
-    D = np.ones((R.shape[1], 3))
-    D[:, 2] = np.sign(np.linalg.det(U @ Vt))
-    return (U * D[:, None, :]) @ Vt
+    D = np.ones(U.shape[:-1])
+    D[..., 2] = np.sign(np.linalg.det(U @ Vt))
+    return (U * D[..., None, :]) @ Vt
 
 
 def _reflect_index(i, n_frames):
@@ -157,43 +158,41 @@ def extract(user, action, camera, mesh_model, device, args):
 
     motion_norm = crop_scale(h36m_2d.astype(np.float32), scale_range=[1, 1])
     clip_len = args.clip_len
-    n_views = 2 if args.flip else 1      # --flip: the window and its mirror image in one batch
-    batch = torch.zeros(n_views, clip_len, 17, 3, dtype=torch.float32, device=device)
     half = clip_len // 2       # even lengths: half frames before, half-1 after (16 -> 8 back, 7 forward)
-    stride = args.stride       # frames between window samples; the centre sample is always frame_n
+    stride = args.stride       # frames between window samples; the centre sample is always the frame itself
 
+    # every frame's window at once: (n_frames, clip_len) frame indices, reflected at the clip's ends
+    idx = np.array([[_reflect_index(f + (j - half) * stride, n_frames) for j in range(clip_len)] for f in range(n_frames)])
+    windows = torch.from_numpy(motion_norm[idx])                    # (n_frames, clip_len, 17, 3)
     all_rotmats = np.zeros((n_frames, 24, 3, 3), dtype=np.float32)
-    all_betas = np.zeros((n_frames,10),dtype=np.float32)
+    all_betas = np.zeros((n_frames, 10), dtype=np.float32)
 
-    for frame_n in range(n_frames):
-        indices = [_reflect_index(frame_n + (j - half) * stride, n_frames) for j in range(clip_len)] # array of indices for this window (accounting for relfecting at boundaries)
-        win_np = motion_norm[indices] # pulling batch of numpy 2D keypoints for frames in window
-
+    # --batch windows per forward pass (their mirror images ride in the same pass with --flip).  The backbone
+    # runs over each whole window (at 81, every frame's representation is informed by 40 frames of context on
+    # each side); only the centre frame's feature vector goes through the SMPL head.
+    for b0 in range(0, n_frames, args.batch):
+        win = windows[b0:b0 + args.batch]
+        n = len(win)
+        if args.flip:
+            win = torch.cat([win, flip_data(win)])
         with torch.no_grad():
-            win_t = torch.from_numpy(win_np[None])
-            if args.flip:
-                win_t = torch.cat([win_t, flip_data(win_t)])
-            batch.copy_(win_t)
-            feat_center = run_backbone(mesh_model, batch, clip_len, device) # Runs the DSTformer backbone over the full window
-                        # (at 81, every frame's representation is informed by 40 frames of context on each side), then slices out just the
-                        # single feature vector for the center frame (clip_len//2, i.e. frame_n itself).
-            smpl_out = mesh_model.head(feat_center.float()) # Feeds that one frame's feature vector through the SMPL regression head, producing a dict with the mesh model's outputs for this single frame: 3D keypoints and SMPL pose parameters.
-
-        theta = smpl_out[0]['theta'].reshape(n_views, -1).float().cpu().numpy()
-        pose_aa = theta[:, :72].reshape(n_views, 24, 3)  # pose in axis-angle format
+            feat_center = run_backbone(mesh_model, win.to(device, non_blocking=True), clip_len, device)
+            theta = mesh_model.head(feat_center.float())[0]['theta'].float().cpu().numpy()     # (n or 2n, 82)
+        pose_aa = theta[:, :72].reshape(-1, 24, 3)                  # pose in axis-angle format
         if args.flip:
             # MotionBERT's own test-time flip (train_mesh.py evaluate): the mirror image's pose mirrored back
             # (flip_thetas), then the two averaged -- as rotations here, not as axis-angle numbers
-            pose_aa[1] = flip_thetas(pose_aa[1:2])[0]
-            R = _Rot.from_rotvec(pose_aa.reshape(-1, 3)).as_matrix().reshape(n_views, 24, 3, 3)
-            all_rotmats[frame_n] = mean_rotation(R).astype(np.float32)
+            pose_aa[n:] = flip_thetas(pose_aa[n:])
+            R = _Rot.from_rotvec(pose_aa.reshape(-1, 3)).as_matrix().reshape(2, n, 24, 3, 3)
+            all_rotmats[b0:b0 + n] = mean_rotation(R).astype(np.float32)
+            all_betas[b0:b0 + n] = theta[:, 72:].reshape(2, n, 10).mean(0)
         else:
-            all_rotmats[frame_n] = _Rot.from_rotvec(pose_aa[0]).as_matrix().astype(np.float32)
-        all_betas[frame_n] = theta[:, 72:].mean(0)
+            all_rotmats[b0:b0 + n] = _Rot.from_rotvec(pose_aa.reshape(-1, 3)).as_matrix().reshape(n, 24, 3, 3).astype(np.float32)
+            all_betas[b0:b0 + n] = theta[:, 72:]
 
     out_path = _betas_path(user, action, args.detector, camera)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    np.savez(out_path, rotmats=all_rotmats, betas=all_betas, avg_betas=np.mean(all_betas, axis=0),
+    save_npz(out_path, rotmats=all_rotmats, betas=all_betas, avg_betas=np.mean(all_betas, axis=0),
              detector=np.array(args.detector), missing=np.array(args.missing), n_missing_joints=n_missing,
              clip_len=clip_len, stride=stride, flip=bool(args.flip))
     return (f'{n_frames} frames' +(f', {n_missing} missing joints ({100 * n_missing / (n_frames * 17):.1f}%) '
@@ -219,6 +218,9 @@ def main():
     ap.add_argument('--flip', action='store_true',
                     help="average each window with its mirror image, as MotionBERT's own mesh evaluation does "
                          "(train_mesh.py, flip: True); twice the MotionBERT time")
+    ap.add_argument('--batch', type=int, default=64,
+                    help='windows per forward pass (default 64, sized for a CPU; on a GPU go as high as memory allows, e.g. 1024)')
+    ap.add_argument('--subset', default=None, help='only the trials of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR)')
     ap.add_argument('--force', action='store_true', help='redo cameras whose output already exists')
     ap.add_argument('--dry-run', action='store_true', help='list what would be run, load nothing')
     args = ap.parse_args()
@@ -228,7 +230,8 @@ def main():
         raise SystemExit(f'--stride {args.stride}: must be >= 1')
 
     require_out_dir()
-    jobs = find_cameras(_twod_path, args.detector, args.user, args.action, set(args.cameras.split(',')) if args.cameras else None)
+    jobs = find_cameras(_twod_path, args.detector, args.user, args.action, set(args.cameras.split(',')) if args.cameras else None,
+                        subset=args.subset)
     if not jobs:
         raise SystemExit(f'no {args.detector} {{cam}}_2d.npz under {_OUT_DIR} for user={args.user or "*"} '
                          f'action={args.action or "*"} -- run step_1_extract_2d.py / step_1_openpose_2d.py first')

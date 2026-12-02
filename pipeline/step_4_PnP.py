@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 
 from config import (DETECTORS, OUT_DIR as _OUT_DIR, twod_path as _twod_path, mesh_pose_path as _mesh_path,
-                    pnp_path as _pnp_path, calib_path, find_cameras, require_out_dir)
+                    pnp_path as _pnp_path, calib_path, find_cameras, require_out_dir, save_npz)
 from utils.calibration import load_calib
 from utils.openpose import H36M_NAMES
 from utils.rts_smoother import rts_smooth_3d
@@ -126,7 +126,7 @@ def place(user, action, camera, args):
 
     out_path = _pnp_path(user, action, args.detector, camera)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    np.savez(out_path,
+    save_npz(out_path,
              kps_H36M_placed=all_kp_H36M_placed,
              kps_SMPL24_placed=all_kp_SMPL24_placed,
              kps_H36M_smooth=all_kp_H36M_smooth,
@@ -146,6 +146,7 @@ def main():
     ap.add_argument('--user', default=None, help='default: every user')
     ap.add_argument('--action', default=None, help='default: every action (of --user, or of every user)')
     ap.add_argument('--cameras', default=None, help='comma-separated subset; default every camera with a mesh pose')
+    ap.add_argument('--subset', default=None, help='only the trials of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR)')
     ap.add_argument('--process-accel-std', default=10.0, type=float)
     ap.add_argument('--exclude-joints', default='',
                     help='H36M joints left out of the PnP correspondences, by name or index, e.g. Hip,RHip,LHip '
@@ -156,7 +157,7 @@ def main():
 
     require_out_dir()
     jobs = find_cameras(_mesh_path, args.detector, args.user, args.action,
-                        set(args.cameras.split(',')) if args.cameras else None)
+                        set(args.cameras.split(',')) if args.cameras else None, subset=args.subset)
     if not jobs:
         raise SystemExit(f'no {args.detector} {{cam}}_mesh_pose.npz under {_OUT_DIR} for user={args.user or "*"} '
                          f'action={args.action or "*"} -- run step_3_extract_3d.py first')

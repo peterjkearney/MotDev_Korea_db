@@ -2,7 +2,7 @@
 
 Writes to {root}/grading/colab/:
     grading_{tasks}.json     run_korea.py --subset file: every rep of the tasks that is usable in the GT3D build
-    run_grading_mesh.sh      the Colab commands (edit the three Drive paths at the top)
+    run_grading_mesh.sh      the Colab job (Drive paths at the top; launch lines in its header)
     upload_list.txt          the GT3D subject folders the run needs on Drive
 
     python analysis/grading/prep_colab.py --tasks B2 B4 [--config C19]
@@ -16,53 +16,123 @@ import numpy as np
 import data as D
 
 SCRIPT = r'''#!/bin/bash
-# Mesh arms for movement grading: {n_reps} reps ({tasks}) of {n_subj} set-{sets} children, all three cameras.
-# Base MotionBERT-Mesh skeleton (step 4) and {config}, with the released checkpoint; optionally again with a fine-tuned one.
-# Resumable: run it again after a disconnect (every step skips what is done).
+# Mesh arms for movement grading: @NREPS@ reps (@TASKS@) of @NSUBJ@ set-@SETS@ children, all three cameras.
+# Base MotionBERT-Mesh skeleton (step 4) and @CONFIG@, with the released checkpoint; optionally again with a fine-tuned one.
+#
+# Launch from a notebook, each on its own line (never chained with && or after a cd):
+#   !pgrep -fa run_grading_mesh || echo "not running"            # check first: do not start it twice
+#   !setsid nohup bash "<Drive folder>/run_grading_mesh.sh" < /dev/null > /content/grading_mesh.log 2>&1 &
+#   !grep -a "^#####\|min\]\|FAILED\|projected\|saved" /content/grading_mesh.log | tail -20
+#   !nvidia-smi                                                   # GPU busy during step_2a and (if cuda won) step_4b
+#
+# The work is done on the VM's own disk ($WORK) -- thousands of small files are slow on Drive -- and the whole tree
+# is saved to Drive as one tar after every stage and every 15 min during @CONFIG@.  After a disconnect, launch it
+# again: it restores the tar and every step skips what is done.
+# Runtime: step_1 to step_4 a few minutes on a GPU (one process and one model load per step, MotionBERT batched).
+# @CONFIG@ (step_4b) is the long part and has not been timed on Colab: the script times one rep on cuda and on cpu,
+# takes the faster, and prints the projected hours before it starts.
 #
 # On Drive beforehand:
-#   $GT3D        the {gt3d} folders listed in upload_list.txt ({n_subj} children; every rep of each child is laid
+#   $DRIVE_GT3D  the @GT3D@ folders listed in upload_list.txt (@NSUBJ@ children; every rep of each child is laid
 #                out, because step_2c fits a child's shape from all of that child's reps)
 #   $MODELS_DIR  the repo's git-ignored models/ folder (smpl_kid_template.npy, openpose_regressor*.npz)
 #   $MB_DIR      MotionBERT with checkpoint/mesh/FT_MB_release_MB_ft_pw3d and data/mesh
-#   $SUBSET      grading_{tag}.json (next to this script)
-set -e
-export GT3D=/content/drive/MyDrive/EDIT_ME/Korea/{set0}/{gt3d}
-export MB_DIR=/content/drive/MyDrive/EDIT_ME/MotionBERT
-export MODELS_DIR=/content/drive/MyDrive/EDIT_ME/models
-RUNS=/content/drive/MyDrive/EDIT_ME/pipeline_runs          # the two OUT_DIRs are made under here
-SUBSET=$RUNS/grading_{tag}.json
-REPO=/content/Korea_db                                       # the repo checkout
-FT_CKPT=""                                                   # e.g. .../finetune_runs/v5_kept/best.bin ; empty = skip the fine-tuned run
+#   $RUNS        grading_@TAG@.json; the saved trees and the results come back here
+set -eo pipefail
+DRIVE_GT3D="/content/drive/MyDrive/MotorDevelopment/Data/Korea/@SET0@/@GT3D@"
+export MB_DIR="/content/drive/MyDrive/MotorDevelopment/MotionBERT"
+export MODELS_DIR="/content/drive/MyDrive/MotorDevelopment/models"
+RUNS="/content/drive/MyDrive/MotorDevelopment/Data/finetune_runs/grading_run2"
+REPO=/content/Korea_db                # the repo checkout
+FT_CKPT=""                            # e.g. .../finetune_runs/v5_kept/best.bin ; empty = skip the fine-tuned run
+BATCH=1024                            # step_2a windows per forward pass; lower it if the GPU runs out of memory
+DEVICE=""                             # step_4b: cuda | cpu ; empty = time one rep on each and take the faster
+SHARDS=$(nproc)                       # step_4b processes side by side (one per CPU core)
+WORK=/content/grading_work            # local disk
 
+exec 9> /content/grading_mesh.lock
+flock -n 9 || { echo "run_grading_mesh.sh is already running"; exit 1; }
+[ -f "$RUNS/grading_@TAG@.json" ] || { echo "no grading_@TAG@.json in $RUNS"; exit 1; }
+mkdir -p $WORK
+cp "$RUNS/grading_@TAG@.json" $WORK/
+SUBSET=$WORK/grading_@TAG@.json
+GT3D=$WORK/@GT3D@
+if [ ! -d $GT3D ]; then                # inputs to local disk, once per VM
+  rm -rf $GT3D.part; cp -r "$DRIVE_GT3D" $GT3D.part; mv $GT3D.part $GT3D
+fi
+N_CAMS=$(python3 -c "import json; print(3 * sum(len(v) for v in json.load(open('$SUBSET'))['trials'].values()))")
 cd $REPO/pipeline
 
-# ---- 1. released checkpoint: step 1 -> step 4 (raw mesh skeleton) -> shapes -> {config}
-export BIOCV_OUT=$RUNS/grading_{tag}_base
+save() {      # $1 = run name: the tree as one tar on Drive (tar's 'file changed as we read it' is fine mid-run)
+  tar cf "$RUNS/$1.tar.part" -C $WORK --exclude='*.tmp' $1 || [ $? -le 1 ]
+  mv "$RUNS/$1.tar.part" "$RUNS/$1.tar"; echo "saved $1 -> $RUNS/$1.tar ($(du -h "$RUNS/$1.tar" | cut -f1))"
+}
+restore() {   # $1 = run name: after a new VM, pick up where the last save left off
+  if [ ! -d $WORK/$1 ] && [ -f "$RUNS/$1.tar" ]; then echo "restoring $1 from Drive"; tar xf "$RUNS/$1.tar" -C $WORK; fi
+}
+stage() {     # run_korea.py on the subset, in the current BIOCV_OUT
+  python3 datasets/korea/run_korea.py --gt3d $GT3D --subset $SUBSET "$@" 2>&1 | tee -a $BIOCV_OUT/run.log
+}
+pick_device() {   # one rep (3 cameras) of @CONFIG@ on each device, in a scratch copy
+  [ -n "$DEVICE" ] && return 0
+  if ! python3 -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)"; then DEVICE=cpu; return 0; fi
+  read U A < <(python3 -c "import json; t = json.load(open('$SUBSET'))['trials']; u = sorted(t)[0]; print(u, t[u][0])")
+  for d in cuda cpu; do
+    B=$WORK/bench_$d; rm -rf $B; mkdir -p $B/$U
+    cp $BIOCV_OUT/*.npz $B/; find $BIOCV_OUT/$U -maxdepth 1 -type f -exec cp {} $B/$U/ \;; cp -r $BIOCV_OUT/$U/$A $B/$U/
+    t0=$(date +%s)
+    BIOCV_OUT=$B python3 step_4b_refine.py --user $U --action $A --configs @CONFIG@ --device $d | grep -a " ok, \|FAILED" || true
+    eval "T_$d=$(( $(date +%s) - t0 ))"
+  done
+  if [ $T_cuda -le $T_cpu ]; then DEVICE=cuda; T=$T_cuda; else DEVICE=cpu; T=$T_cpu; fi
+  echo "##### step_4b on one rep: cuda $T_cuda s, cpu $T_cpu s -> $DEVICE;" \
+       "projected $(python3 -c "print(round($T / 3 * $N_CAMS / $SHARDS / 3600, 1))") h for $N_CAMS cameras in $SHARDS processes"
+}
+refine() {    # $1 = run name: @CONFIG@ in parallel, saved every 15 min, then scoring and tables
+  pick_device
+  ( while sleep 900; do save $1 > /dev/null; done ) & SAVER=$!
+  stage --from step_4b --configs @CONFIG@ --shards $SHARDS --device $DEVICE || true
+  kill $SAVER 2> /dev/null || true; wait $SAVER 2> /dev/null || true
+  save $1
+}
+
+# ---- 1. released checkpoint: step 1 -> step 4 (raw mesh skeleton) -> shapes -> @CONFIG@
+BASE=grading_@TAG@_base
+restore $BASE
+export BIOCV_OUT=$WORK/$BASE
 mkdir -p $BIOCV_OUT
-python3 datasets/korea/run_korea.py --gt3d $GT3D --subset $SUBSET --configs {config} 2>&1 | tee -a $BIOCV_OUT/run.log
+echo "##### $BASE: step_1 to step_2c"
+stage --until step_2c --batch $BATCH
+save $BASE
+echo "##### $BASE: @CONFIG@"
+refine $BASE
 
 # ---- 2. fine-tuned checkpoint: same 2D, targets and shapes (cloned), MotionBERT side redone
 if [ -n "$FT_CKPT" ]; then
-  FT_OUT=$RUNS/grading_{tag}_ft
-  if [ ! -d $FT_OUT ]; then
-    cp $SUBSET $BIOCV_OUT/                                    # clone_out_dir looks for the subset under --src
-    python3 datasets/korea/clone_out_dir.py --src $BIOCV_OUT --dst $FT_OUT --subset grading_{tag}
+  FT=grading_@TAG@_ft
+  restore $FT
+  if [ ! -d $WORK/$FT ]; then
+    cp $SUBSET $WORK/$BASE/                                   # clone_out_dir looks for the subset under --src
+    python3 datasets/korea/clone_out_dir.py --src $WORK/$BASE --dst $WORK/$FT --subset grading_@TAG@
   fi
-  export BIOCV_OUT=$FT_OUT
-  export MB_MESH_CKPT=$FT_CKPT
-  python3 datasets/korea/run_korea.py --gt3d $GT3D --subset $SUBSET --from step_2a --until step_4 2>&1 | tee -a $FT_OUT/run.log
-  python3 datasets/korea/run_korea.py --gt3d $GT3D --subset $SUBSET --from step_4b --configs {config} 2>&1 | tee -a $FT_OUT/run.log
+  export BIOCV_OUT=$WORK/$FT
+  export MB_MESH_CKPT="$FT_CKPT"
+  echo "##### $FT: step_2a to step_4 with $FT_CKPT"
+  stage --from step_2a --until step_4 --batch $BATCH
+  save $FT
+  echo "##### $FT: @CONFIG@"
+  refine $FT
 fi
 
 # ---- 3. what grading needs back on the Mac: the per-camera skeleton files only (small)
-cd $RUNS
-for run in grading_{tag}_base grading_{tag}_ft; do
+cd $WORK
+for run in grading_@TAG@_base grading_@TAG@_ft; do
   [ -d $run ] || continue
-  find $run -path '*/Analysis/PnP/openpose/*_pnp.npz' -o -path '*/Analysis/PnP/openpose/{config}/*_pnp.npz' \
-     -o -name 'results_table_tri.csv' -o -name 'configs_summary.txt' | tar czf $run.pnp.tgz -T -
-  ls -lh $run.pnp.tgz
+  find $run -path '*/Analysis/PnP/openpose/*_pnp.npz' -o -path '*/Analysis/PnP/openpose/@CONFIG@/*_pnp.npz' \
+     -o -name 'results_table_tri.csv' -o -name 'configs_summary.txt' | tar czf "$RUNS/$run.pnp.tgz" -T -
+  ls -lh "$RUNS/$run.pnp.tgz"
 done
+echo "##### finished"
 '''
 
 
@@ -92,8 +162,11 @@ def main():
     with open(os.path.join(out, f"grading_{tag}.json"), "w") as f:
         json.dump(sub, f, indent=1)
     with open(os.path.join(out, "run_grading_mesh.sh"), "w") as f:
-        f.write(SCRIPT.format(n_reps=n, n_subj=len(trials), tasks=" + ".join(a.tasks), sets="/".join(sets), set0=sets[0],
-                              config=a.config, gt3d=a.gt3d, tag=tag))
+        script = SCRIPT
+        for k, v in dict(NREPS=n, NSUBJ=len(trials), TASKS=" + ".join(a.tasks), SETS="/".join(sets), SET0=sets[0],
+                         CONFIG=a.config, GT3D=a.gt3d, TAG=tag).items():
+            script = script.replace(f"@{k}@", str(v))
+        f.write(script)
     with open(os.path.join(out, "upload_list.txt"), "w") as f:
         f.write("\n".join(f"{c[0]}/{a.gt3d}/{c}" for c in sorted(trials)) + "\n")
     size = sum(os.path.getsize(os.path.join(dp, fn)) for c in trials

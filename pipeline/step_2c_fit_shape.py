@@ -52,7 +52,7 @@ import os
 
 import numpy as np
 
-from config import OUT_DIR, tri_target_path, shapes_path, cohort_shapes_path, require_out_dir
+from config import OUT_DIR, tri_target_path, shapes_path, cohort_shapes_path, require_out_dir, save_npz, read_subset
 from utils.smpl_lite import (SEGMENTS, SEGMENTS_NO_WIDTH, load_linear, midpoint_centres, fit_betas, seg_lengths_mm,
                              data_seg_lengths, mesh_height_m, girth_rings, girths_mm)
 
@@ -126,7 +126,7 @@ def fit_subject(user, targets, lin_adult, lin_kid, lin_adult24, lin_kid24, lin_o
                                 lam_rest=args.lam_rest)
     out = shapes_path(user)
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    np.savez(out, adult=adult.astype(np.float32), kid=kid.astype(np.float32),
+    save_npz(out, adult=adult.astype(np.float32), kid=kid.astype(np.float32),
              adult_rms_mm=rms_a, kid_rms_mm=rms_k,
              adult_height_m=mesh_height_m(lin_adult, adult), kid_height_m=mesh_height_m(lin_kid, kid),
              segments=np.array([f'{a}-{b}' for a, b in SEGMENTS]), target_mm=tgt, target_iqr_mm=iqr, target_n=n,
@@ -182,7 +182,7 @@ def cohort(args):
             extra[k], extra[k + '_all'] = np.median(v, 0).astype(np.float32), np.array(v, dtype=np.float32)
         else:
             print(f'note: {len(subs) - len(v)} subject(s) have no {k} (refit with --force); no cohort {k} written')
-    np.savez(cohort_shapes_path(), kid=med_kid.astype(np.float32), adult=med_adult.astype(np.float32),
+    save_npz(cohort_shapes_path(), kid=med_kid.astype(np.float32), adult=med_adult.astype(np.float32),
              subjects=np.array(subs), kid_all=kids.astype(np.float32), adult_all=adults.astype(np.float32),
              note=np.array('median over subjects of step_2c shapes'), **extra)
     w = kids[:, -1]
@@ -194,6 +194,9 @@ def cohort(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--user', default=None, help='default: every subject with a triangulated target')
+    ap.add_argument('--subset', default=None,
+                    help="only the subjects of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR); each is "
+                         'still fitted from all of its reps')
     ap.add_argument('--lam', type=float, default=1.0, help='ridge weight toward the mean shape')
     ap.add_argument('--sigma-mm', type=float, default=10.0, help='segment-length noise scale')
     ap.add_argument('--lam-rest', type=float, default=10.0,
@@ -210,6 +213,9 @@ def main():
         cohort(args)
         return
     subs = subjects_with_targets(args.user)
+    if args.subset:
+        keep = set(read_subset(args.subset)[1])
+        subs = {u: v for u, v in subs.items() if u in keep}
     if not subs:
         raise SystemExit(f'no openpose_tri_h36m.npz under {OUT_DIR} for user={args.user or "*"}')
     todo = [u for u in subs if args.force or not os.path.exists(shapes_path(u))]

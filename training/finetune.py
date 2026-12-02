@@ -60,6 +60,52 @@ def to(dev, gt):
     return {k: v.to(dev) for k, v in gt.items()}
 
 
+class PoseOnly(torch.utils.data.Dataset):
+    """MotionSMPL minus its per-sample SMPL forward: (2D, {'pose', 'shape'}) with the same clip, confidence clip and
+    flip (same random.random() call), so the targets can be made on the GPU for the whole batch (MixTargets).  The
+    original runs a 6890-vertex SMPL per clip on the DataLoader's CPU workers -- the bottleneck on a 2-core Colab."""
+
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, index):
+        from lib.utils.utils_data import flip_data
+        from lib.utils.utils_mesh import flip_thetas
+        d = self.ds
+        motion_2d = d.motion_2d[index]
+        motion_2d[:, :, 2] = np.clip(motion_2d[:, :, 2], 0, 1)
+        pose = d.motion_smpl_3d['pose'][index].reshape(-1, 24, 3)
+        shape = d.motion_smpl_3d['shape'][index]
+        if d.data_split == 'train' and d.flip and random.random() > 0.5:
+            motion_2d = flip_data(motion_2d)
+            pose = flip_thetas(pose)
+        return motion_2d, dict(pose=torch.from_numpy(pose).reshape(-1, 72).float(),
+                               shape=torch.from_numpy(shape).reshape(-1, 10).float())
+
+
+class MixTargets:
+    """MotionSMPL.__getitem__'s targets (theta, kp_3d, verts; mm, root-relative) for a whole batch, on the device."""
+
+    def __init__(self, data_root, J, dev):
+        from lib.utils.utils_smpl import SMPL
+        self.smpl = SMPL(data_root, batch_size=1).to(dev)
+        self.J = J.to(dev)
+
+    @torch.no_grad()
+    def __call__(self, g):
+        B, T = g['pose'].shape[:2]
+        pose, shape = g['pose'].reshape(B * T, 72), g['shape'].reshape(B * T, 10)
+        o = self.smpl(betas=shape, body_pose=pose[:, 3:], global_orient=pose[:, :3], pose2rot=True)
+        verts = o.vertices * 1000.0
+        kp = torch.matmul(self.J, verts)
+        verts, kp = verts - kp[:, :1], kp - kp[:, :1]
+        return dict(theta=torch.cat([pose, shape], -1).reshape(B, T, 82), kp_3d=kp.reshape(B, T, 17, 3),
+                    verts=verts.reshape(B, T, -1, 3))
+
+
 def mb_loss(criterion, output, gt, a):
     d = criterion(output, gt)
     return (a.lambda_3d * d['loss_3d_pos'] + a.lambda_scale * d['loss_3d_scale'] + a.lambda_3dv * d['loss_3d_velocity']
@@ -85,13 +131,15 @@ def evaluate(model, body, loader, dev, max_batches=None):
 
 
 @torch.no_grad()
-def evaluate_mix(model, loader, dev, max_batches):
+def evaluate_mix(model, loader, dev, max_batches, targets=None):
     model.eval()
     e, pa, n = 0.0, 0.0, 0
     for i, (x, gt) in enumerate(loader):
         if i >= max_batches:
             break
         out = model(x.to(dev).float())[0]['kp_3d']
+        if targets is not None:
+            gt = targets({k: v.to(dev).float() for k, v in gt.items()})
         g = gt['kp_3d'].to(dev).float()
         out, g = out - out[:, :, :1], g - g[:, :, :1]
         e += (out - g).norm(dim=-1).mean().item() * len(x)
@@ -133,6 +181,9 @@ def main():
     ap.add_argument('--exclude-source', default='', help="comma list of seq_source labels left out of TRAINING, e.g. "
                                                           "'kept' (viewer-kept reps); dev is never filtered")
     ap.add_argument('--workers', type=int, default=2)
+    ap.add_argument('--eval-batch', type=int, default=128, help='dev clips per forward pass (scores do not depend on it)')
+    ap.add_argument('--cpu-mix-targets', action='store_true',
+                    help="MotionBERT's original per-clip SMPL on the CPU workers (slow); default builds them on the GPU")
     ap.add_argument('--dev-batches', type=int, default=0, help='0 = all of dev')
     ap.add_argument('--mix-val-batches', type=int, default=20)
     ap.add_argument('--print-every', type=int, default=50)
@@ -165,14 +216,14 @@ def main():
                     seqs=seqs)
     kw = dict(num_workers=opts.workers, pin_memory=dev == 'cuda')
     tl = DataLoader(tr, batch_size=opts.batch_size, shuffle=True, drop_last=True, **kw)
-    dl = DataLoader(dv, batch_size=opts.batch_size, shuffle=False, **kw)
+    dl = DataLoader(dv, batch_size=opts.eval_batch, shuffle=False, **kw)
     print(f'Korea train sources: ' + ', '.join(f'{k} {int((tr.seq_source[tr.seqs] == k).sum())}'
                                                for k in sorted(set(tr.seq_source[tr.seqs])))
           + (f' ({tr.n_dropped_source} sequences excluded: {opts.exclude_source})' if opts.exclude_source else ''))
     print(f'Korea train: {len(tr.seqs)} sequences ({tr.n_dropped_proj} dropped, projection > {opts.max_proj_px} px), '
           f'{len(tr)} clips, {len(tl)} batches/epoch | dev {len(dv.seqs)} sequences, {len(dv)} clips | {dev}', flush=True)
 
-    mix_iters, mix_val, criterion = {}, None, None
+    mix_iters, mix_val, criterion, mix_targets = {}, None, None, None
     if opts.mix != 'none':
         from lib.data.dataset_mesh import MotionSMPL
         criterion = MeshLoss(loss_type=args.loss_type, device=dev)
@@ -181,10 +232,13 @@ def main():
         # the model's, or prediction and target disagree on which leg is which (released model on 3DPW: 155 mm).
         J_model = model.head.smpl.J_regressor_h36m.detach().cpu().clone()
 
+        if not opts.cpu_mix_targets:
+            mix_targets = MixTargets(args.data_root, J_model, dev)
+
         def mesh_set(split, name):
             ds = MotionSMPL(args, data_split=split, dataset=name)
             ds.smpl.J_regressor_h36m = J_model.clone()
-            return ds
+            return ds if opts.cpu_mix_targets else PoseOnly(ds)
         for name in opts.mix.split(','):
             ds = mesh_set('train', name)
             mix_iters[name] = [DataLoader(ds, batch_size=opts.batch_size, shuffle=True, drop_last=True, **kw), None]
@@ -207,7 +261,7 @@ def main():
     def report(epoch, t0):
         m = evaluate(model, body, dl, dev, opts.dev_batches or None)
         if mix_val is not None:
-            m.update({f'pw3d_{k}': v for k, v in evaluate_mix(model, mix_val, dev, opts.mix_val_batches).items()})
+            m.update({f'pw3d_{k}': v for k, v in evaluate_mix(model, mix_val, dev, opts.mix_val_batches, mix_targets).items()})
         m['epoch'], m['minutes'] = epoch, round((time.time() - t0) / 60, 1)
         history.append(m)
         with open(os.path.join(opts.out, 'history.json'), 'w') as f:
@@ -233,9 +287,14 @@ def main():
                 if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm):
                     mod.eval()
         run = {}
-        for i, (x, gt) in enumerate(tl):
+        it_tl = iter(tl)
+        t_mark, wait = time.time(), 0.0                    # wall time / data-wait since the last print
+        for i in range(len(tl)):
             if opts.smoke and i >= 10:
                 break
+            tw = time.time()
+            x, gt = next(it_tl)
+            wait += time.time() - tw
             gt = to(dev, gt)
             L = korea_loss(model(x.to(dev)), gt, body)
             loss = opts.w_rot * L['rot'] + opts.w_dir * L['dir'] + opts.w_pos * L['pos'] + opts.w_vel * L['vel'] \
@@ -243,19 +302,27 @@ def main():
             opt.zero_grad()
             loss.backward()
             if mix_names and step % opts.mix_every == 0:
+                tw = time.time()
                 xm, gm = next_mix(mix_names[(step // opts.mix_every) % len(mix_names)])
+                wait += time.time() - tw
                 gm = {k: v.to(dev).float() for k, v in gm.items()}
+                if mix_targets is not None:
+                    gm = mix_targets(gm)
                 lm = opts.mix_weight * mb_loss(criterion, model(xm.to(dev).float()), gm, args)
                 lm.backward()
                 L['mix'] = lm.detach()
             opt.step()
             step += 1
-            for k, v in {**L, 'total': loss}.items():
-                v = float(v.detach()) if torch.is_tensor(v) else float(v)
+            for k, v in {**L, 'total': loss}.items():            # running averages stay on the device: no
+                v = v.detach() if torch.is_tensor(v) else float(v)  # per-step GPU sync, read only at print time
                 run[k] = 0.9 * run.get(k, v) + 0.1 * v
             if i % opts.print_every == 0:
-                print(f'  epoch {epoch} [{i}/{len(tl)}]{" (backbone frozen)" if frozen else ""} '
-                      + ' '.join(f'{k} {v:.4g}' for k, v in run.items()), flush=True)
+                vals = ' '.join(f'{k} {float(v):.4g}' for k, v in run.items())     # float() syncs here
+                dt = time.time() - t_mark
+                n = 1 if i == 0 else opts.print_every
+                print(f'  epoch {epoch} [{i}/{len(tl)}]{" (backbone frozen)" if frozen else ""} {vals} '
+                      f's/step {dt / n:.3g} wait% {100 * wait / max(dt, 1e-9):.0f}', flush=True)
+                t_mark, wait = time.time(), 0.0
         sched.step()
         m = report(epoch, t0)
         torch.save({'model': model.state_dict(), 'epoch': epoch, 'dev': m}, os.path.join(opts.out, f'epoch_{epoch}.bin'))

@@ -177,10 +177,45 @@ def subset_dir(name):
     return os.path.join(OUT_DIR, name)
 
 
-def find_cameras(path_fn, detector, user=None, action=None, cameras=None):
+def save_npz(path, **arrays):
+    """np.savez through a temporary file and os.replace, so a killed run never leaves a truncated file
+    that the next run would take as done (steps skip by file existence)."""
+    import numpy as np
+    tmp = f'{path}.{os.getpid()}.tmp'
+    try:
+        with open(tmp, 'wb') as f:
+            np.savez(f, **arrays)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def subset_trials(subset):
+    """--subset (a pick_dev_subset.py JSON, or its name under OUT_DIR) -> {(user, action)}, or None without one."""
+    if not subset:
+        return None
+    return {(u, a) for u, acts in read_subset(subset)[1].items() for a in acts}
+
+
+def parse_shard(spec):
+    """'2/4' -> (1, 4): this process takes every 4th unit of work starting at the 2nd (1-based on the command line)."""
+    try:
+        i, n = (int(v) for v in spec.split('/'))
+        assert 1 <= i <= n
+    except Exception:
+        raise SystemExit(f"--shard {spec!r}: give it as i/n with 1 <= i <= n, e.g. 1/2")
+    return i - 1, n
+
+
+def find_cameras(path_fn, detector, user=None, action=None, cameras=None, subset=None):
     """[(user, action, cam)] for every file `path_fn(user, action, detector, cam)` under OUT_DIR,
-    narrowed by --user / --action / --cameras when given.  How the batch steps discover work."""
+    narrowed by --user / --action / --cameras / --subset when given.  How the batch steps discover work."""
     import glob
+    keep = subset_trials(subset)
+    if keep is not None and not user and not action:
+        # glob trial by trial: OUT_DIR can hold many more reps than the subset (and be on Drive)
+        return [j for u, a in sorted(keep) for j in find_cameras(path_fn, detector, u, a, cameras)]
     out = []
     for p in sorted(glob.glob(path_fn(user or '*', action or '*', detector, '*'))):
         suffix = os.path.basename(path_fn('u', 'a', detector, ''))          # e.g. '_2d.npz'
@@ -189,7 +224,7 @@ def find_cameras(path_fn, detector, user=None, action=None, cameras=None):
             continue
         # {OUT_DIR}/{user}/{action}/Analysis/...: the first two components, whatever the depth below
         u, a = os.path.relpath(p, OUT_DIR).split(os.sep)[:2]
-        if cameras is None or cam in cameras:
+        if (cameras is None or cam in cameras) and (keep is None or (u, a) in keep):
             out.append((u, a, cam))
     return out
 

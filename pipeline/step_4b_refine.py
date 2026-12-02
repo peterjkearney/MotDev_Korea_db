@@ -49,7 +49,7 @@ import torch
 
 import formulations
 from config import (DETECTORS, OUT_DIR, twod_path, betas_path, final_betas_path, pnp_path, shapes_path,
-                    cohort_shapes_path, calib_path, stature_path, find_cameras, require_out_dir)
+                    cohort_shapes_path, calib_path, stature_path, find_cameras, require_out_dir, save_npz, parse_shard)
 from step_4_PnP import solve_root_pose, parse_joints, _PNP_CONF_THRESH
 from utils.calibration import load_calib
 from utils.rts_smoother import rts_smooth_3d
@@ -491,6 +491,10 @@ def main():
     ap.add_argument('--cameras', default=None, help='comma-separated subset; default every camera with pass-1 rotations')
     ap.add_argument('--configs', default='all', help="'all', 'chain', 'loo', or comma-separated ids (formulations.py)")
     ap.add_argument('--device', default='auto', help='cpu | cuda | auto')
+    ap.add_argument('--subset', default=None, help='only the trials of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR)')
+    ap.add_argument('--shard', default=None,
+                    help="i/n: this process takes every n-th camera starting at the i-th, so n copies (1/n ... n/n) run side "
+                         'by side without doing the same camera twice')
     ap.add_argument('--force', action='store_true', help='redo cameras whose output exists')
     ap.add_argument('--verbose', action='store_true', help='print the solver log for every camera')
     ap.add_argument('--dry-run', action='store_true')
@@ -499,7 +503,10 @@ def main():
     device = torch.device('cuda' if args.device == 'auto' and torch.cuda.is_available() else
                           'cpu' if args.device == 'auto' else args.device)
     want = set(args.cameras.split(',')) if args.cameras else None
-    work = find_cameras(betas_path, args.detector, args.user, args.action, want)
+    work = find_cameras(betas_path, args.detector, args.user, args.action, want, subset=args.subset)
+    if args.shard:
+        i, n = parse_shard(args.shard)
+        work = work[i::n]
     if not work:
         raise SystemExit(f'no {args.detector} {{cam}}_betas.npz under {OUT_DIR} -- run step_2a first')
     sel = formulations.select(args.configs)
@@ -520,7 +527,7 @@ def main():
             out = run_camera(u, a, args.detector, c, cid, cfg, shapes, device, log)
             p = pnp_path(u, a, args.detector, c, cid)
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            np.savez(p, **out)
+            save_npz(p, **out)
             print(f'{u}/{a} cam {c} {cid}: ok, {int(out["pnp_ok"].sum())} frames, {time.time() - t0:.0f} s', flush=True)
             n_ok += 1
         except Exception as e:                                       # one bad camera must not stop the batch

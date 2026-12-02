@@ -27,7 +27,7 @@ import os
 import numpy as np
 
 from config import (DETECTORS, OUT_DIR as _OUT_DIR, twod_path as _twod_path, betas_path as _betas_path,
-                    final_betas_path as _final_path, find_cameras, require_out_dir)
+                    final_betas_path as _final_path, find_cameras, require_out_dir, save_npz)
 
 _CONF_GATE = 0.7   # mean 2D confidence a frame needs for its betas to count
 
@@ -43,7 +43,7 @@ def finalise(user, action, camera, args):
     betas = np.median(all_betas[gate], axis=0)
     out = _final_path(user, action, args.detector, camera)
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    np.savez(out, betas=betas, n_frames_used=int(gate.sum()), n_frames=len(gate),
+    save_npz(out, betas=betas, n_frames_used=int(gate.sum()), n_frames=len(gate),
              conf_gate=args.conf_gate, camera=camera, detector=np.array(args.detector))
     return f'betas from {gate.sum()}/{len(gate)} frames'
 
@@ -55,6 +55,7 @@ def main():
     ap.add_argument('--user', default=None, help='default: every user')
     ap.add_argument('--action', default=None, help='default: every action (of --user, or of every user)')
     ap.add_argument('--cameras', default=None, help='comma-separated subset; default every camera with betas')
+    ap.add_argument('--subset', default=None, help='only the trials of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR)')
     ap.add_argument('--conf-gate', type=float, default=_CONF_GATE)
     ap.add_argument('--force', action='store_true', help='redo cameras whose output already exists')
     ap.add_argument('--dry-run', action='store_true', help='list what would be run')
@@ -62,7 +63,7 @@ def main():
 
     require_out_dir()
     jobs = find_cameras(_betas_path, args.detector, args.user, args.action,
-                        set(args.cameras.split(',')) if args.cameras else None)
+                        set(args.cameras.split(',')) if args.cameras else None, subset=args.subset)
     if not jobs:
         raise SystemExit(f'no {args.detector} {{cam}}_betas.npz under {_OUT_DIR} for user={args.user or "*"} '
                          f'action={args.action or "*"} -- run step_2a_extract_betas.py first')

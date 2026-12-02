@@ -31,7 +31,7 @@ from scipy.spatial.transform import Rotation as _Rot
 
 _SCRIPT_DIR     = os.path.dirname(os.path.abspath(__file__))
 from config import (DETECTORS, OUT_DIR as _OUT_DIR, betas_path as _betas_path, final_betas_path as _final_path,
-                    mesh_pose_path as _mesh_path, stature_path, find_cameras, require_out_dir)
+                    mesh_pose_path as _mesh_path, stature_path, find_cameras, require_out_dir, save_npz)
 from config import MB_DIR as _MB_DIR      # resolved in config.py; ../MotionBERT no longer holds here
 
 from config import require_motionbert
@@ -145,19 +145,20 @@ def build(user, action, camera, mesh_model, device, args):
 
     all_kp_H36M_scaled = np.zeros((n_frames, 17, 3), dtype=np.float32)
     all_kp_SMPL24_scaled = np.zeros((n_frames, 24, 3), dtype=np.float32)
-    for frame_n in range(n_frames):
-        pred_rotmats = rotmats_pass1[frame_n, 1:].unsqueeze(0).to(device)
-        global_orient = rotmats_pass1[frame_n, 0:1].unsqueeze(0).to(device)
+    smpl = mesh_model.head.smpl
+    for b0 in range(0, n_frames, args.batch):                       # SMPL over --batch frames at a time
+        rot = rotmats_pass1[b0:b0 + args.batch].to(device)
         with torch.no_grad():
-            smpl_out = mesh_model.head.smpl(betas=final_betas, body_pose=pred_rotmats, global_orient=global_orient, pose2rot=False)
-        kp_H36M_raw = (mesh_model.head.smpl.J_regressor_h36m @ smpl_out.vertices)[0].cpu().numpy()   # H36M joints from the mesh
-        all_kp_H36M_scaled[frame_n] = kp_H36M_raw * mb_scale_factor
-        kp_SMPL24_raw = (mesh_model.head.smpl.J_regressor @ smpl_out.vertices)[0].cpu().numpy()      # SMPL-24 joints from the mesh
-        all_kp_SMPL24_scaled[frame_n] = kp_SMPL24_raw * mb_scale_factor
+            verts = smpl(betas=final_betas.expand(len(rot), -1), body_pose=rot[:, 1:], global_orient=rot[:, 0:1],
+                         pose2rot=False).vertices
+            kp_H36M_raw = (smpl.J_regressor_h36m @ verts).cpu().numpy()      # H36M joints from the mesh
+            kp_SMPL24_raw = (smpl.J_regressor @ verts).cpu().numpy()         # SMPL-24 joints from the mesh
+        all_kp_H36M_scaled[b0:b0 + len(rot)] = kp_H36M_raw * mb_scale_factor
+        all_kp_SMPL24_scaled[b0:b0 + len(rot)] = kp_SMPL24_raw * mb_scale_factor
 
     out_path = _mesh_path(user, action, args.detector, camera)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    np.savez(out_path, kps_H36M_scaled=all_kp_H36M_scaled, kps_SMPL24_scaled=all_kp_SMPL24_scaled,
+    save_npz(out_path, kps_H36M_scaled=all_kp_H36M_scaled, kps_SMPL24_scaled=all_kp_SMPL24_scaled,
              rotmats=rotmats_pass1.numpy(), scale_factor=mb_scale_factor, mesh_height_m=mesh_height,
              stature_m=actual_height, betas=final_betas.cpu().numpy().ravel(), detector=np.array(args.detector))
     return f'{n_frames} frames, mesh T-pose {mesh_height:.3f} m vs subject {actual_height:.2f} m -> scale x{mb_scale_factor:.3f}'
@@ -170,13 +171,15 @@ def main():
     ap.add_argument('--user', default=None, help='default: every user')
     ap.add_argument('--action', default=None, help='default: every action (of --user, or of every user)')
     ap.add_argument('--cameras', default=None, help='comma-separated subset; default every camera with final betas')
+    ap.add_argument('--batch', type=int, default=256, help='frames per SMPL call (default 256)')
+    ap.add_argument('--subset', default=None, help='only the trials of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR)')
     ap.add_argument('--force', action='store_true', help='redo cameras whose output already exists')
     ap.add_argument('--dry-run', action='store_true', help='list what would be run, load nothing')
     args = ap.parse_args()
 
     require_out_dir()
     jobs = find_cameras(_final_path, args.detector, args.user, args.action,
-                        set(args.cameras.split(',')) if args.cameras else None)
+                        set(args.cameras.split(',')) if args.cameras else None, subset=args.subset)
     if not jobs:
         raise SystemExit(f'no {args.detector} {{cam}}_final_betas.npz under {_OUT_DIR} for user={args.user or "*"} '
                          f'action={args.action or "*"} -- run step_2b_finalise_betas.py first')

@@ -38,7 +38,7 @@ import json
 
 from config import (DETECTORS, OUT_DIR as _OUT_DIR, mocap_path as _mocap_path, tri_target_path as _tri_path,
                     twod_path as _twod_path, pnp_path as _pnp_path, metrics_path as _metrics_path,
-                    spider_path as _spider_path, stature_path, find_cameras, require_out_dir)
+                    spider_path as _spider_path, stature_path, find_cameras, require_out_dir, save_npz)
 from utils import metrics as M
 LAB_UP = np.array([0.0, 0.0, 1.0])   # lab frame: Z up, floor z = 0 (mocap; the fitted floor for Korea)
 
@@ -364,7 +364,7 @@ def score_trial(user, action, cameras, args):
     # chart, so index i means the same camera in both.
     metrics_path = _metrics_path(user, action, args.detector, args.gt, args.config, args.tri)
     ex =[extras[i] for i in order]
-    np.savez(metrics_path,
+    save_npz(metrics_path,
              gt=np.array(args.gt), tri=np.array(args.tri if args.gt == 'triangulated' else ''),
              detector=np.array(args.detector), stature_mm=np.array(stature_mm if stature_mm else np.nan),
              pa_mpjpe=np.array([e['pa_mpjpe'] for e in ex]),
@@ -400,6 +400,7 @@ def main():
     ap.add_argument('--user', default=None, help='default: every user')
     ap.add_argument('--action', default=None, help='default: every action (of --user, or of every user)')
     ap.add_argument('--cameras', default=None, help='comma-separated subset; default every camera with a PnP result')
+    ap.add_argument('--subset', default=None, help='only the trials of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR)')
     ap.add_argument('--conf-thresh', type=float, default=0.3)
     ap.add_argument('--gt', choices=['mocap', 'triangulated'], default='mocap',
                     help='ground truth: mocap, or the triangulated OpenPose target (the only option for Korea, '
@@ -432,7 +433,7 @@ def score_all(args):
     want = set(args.cameras.split(',')) if args.cameras else None
     by_trial = {}
     for u, a, c in find_cameras(lambda uu, aa, dd, cc: _pnp_path(uu, aa, dd, cc, args.config),
-                                args.detector, args.user, args.action, want):
+                                args.detector, args.user, args.action, want, subset=args.subset):
         by_trial.setdefault((u, a), []).append(c)
     if not by_trial:
         msg = (f'no {args.detector} {{cam}}_pnp.npz under {_OUT_DIR} for user={args.user or "*"} '
