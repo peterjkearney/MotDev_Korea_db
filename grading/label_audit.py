@@ -8,9 +8,10 @@ per-camera JSONs (label only, from the file tail), and reports per task:
   - label vs rep duration and rep number (what a no-pose "floor" model can use)
   - label vs 3D usability (is the triangulated subset a biased sample of grades?)
 
-    python analysis/label_audit.py [--root /Volumes/Sandisk_SSD/MotorDevelopment/Korea]
+    python grading/label_audit.py [--root /Volumes/Sandisk_SSD/MotorDevelopment/Korea]
 
-Writes {root}/label_audit.csv (one row per task) and prints the tables.
+Writes {GRADING_ROOT}/label_audit.csv (one row per task; GRADING_ROOT defaults to MovementGrading/ beside --root)
+and prints the tables.
 """
 import argparse
 import json
@@ -132,7 +133,9 @@ def main():
     print("\n== children by split ==")
     print(df.groupby(["set", "split"]).child.nunique().unstack(fill_value=0).to_string())
 
-    out = os.path.join(a.root, "label_audit.csv")
+    groot = os.environ.get("GRADING_ROOT", os.path.join(os.path.dirname(os.path.abspath(a.root)), "MovementGrading"))
+    os.makedirs(groot, exist_ok=True)
+    out = os.path.join(groot, "label_audit.csv")
     t.to_csv(out)
     print(f"\nwrote {out}")
 

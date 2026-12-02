@@ -12,7 +12,7 @@ test split (test children are not touched here).  Each rep's out-of-fold class p
 averaged over the repeats, then scored; 95% intervals and paired differences come from a
 bootstrap over children.
 
-    python analysis/grading/baselines.py --tasks B2 B4 [--cam 1] [--no-net]
+    python grading/baselines.py --tasks B2 B4 [--cam 1] [--no-net]
 """
 import argparse
 import os
@@ -235,7 +235,7 @@ def main():
     ap.add_argument("--no-net", action="store_true")
     ap.add_argument("--root", default=D.KOREA_ROOT)
     a = ap.parse_args()
-    out = os.path.join(a.root, "grading")
+    out = D.RESULTS
     tables = []
     for task in a.tasks:
         t, oof = run_task(task, a.cam, not a.no_net, a.repeats, a.root)

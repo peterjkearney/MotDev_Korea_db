@@ -7,7 +7,7 @@ with the same joints, normalisation, summary features and folds, so the only dif
 depth axis and the triangulation's cleaning of the keypoints.  The floors are re-scored on the
 same reps.  Evaluation as in baselines.py (child-grouped repeated CV, test children untouched).
 
-    python analysis/grading/oracle.py --tasks B2 B4
+    python grading/oracle.py --tasks B2 B4
 """
 import argparse
 import json
@@ -27,7 +27,7 @@ K = B.K
 
 def run_task(task, repeats, use_net, root):
     meta, seqs = D.load3d(task, root)
-    z = np.load(os.path.join(root, "grading", f"seq2d_{task}.npz"), allow_pickle=True)
+    z = np.load(os.path.join(D.CACHE, f"seq2d_{task}.npz"), allow_pickle=True)
     nt = pd.DataFrame(json.loads(str(z["meta"]))).set_index("stub").n_tracks1
     rows, f2, f3, s2, s3, qual = [], [], [], [], [], []
     for r in meta.itertuples():
@@ -114,7 +114,7 @@ def main():
     ap.add_argument("--no-net", action="store_true")
     ap.add_argument("--root", default=D.KOREA_ROOT)
     a = ap.parse_args()
-    out = os.path.join(a.root, "grading")
+    out = D.RESULTS
     tables = []
     for task in a.tasks:
         t, oof = run_task(task, a.repeats, not a.no_net, a.root)

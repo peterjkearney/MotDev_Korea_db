@@ -12,7 +12,7 @@ Arms (random forest on summary features, and the 1D conv net on the sequence):
                camera it came from, so it has one score.
 Each is trained on camera 1 (front), camera 2, camera 3, or all three pooled, and scored on each camera.
 
-    python analysis/grading/crossview.py --tasks B2 B4
+    python grading/crossview.py --tasks B2 B4
 """
 import argparse
 import os
@@ -169,7 +169,7 @@ def main():
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--root", default=D.KOREA_ROOT)
     a = ap.parse_args()
-    out = os.path.join(a.root, "grading")
+    out = D.RESULTS
     for task in a.tasks:
         t, c = run_task(task, a.repeats, a.root)
         t.to_csv(os.path.join(out, f"crossview_{task}.csv"), index=False)

@@ -1,12 +1,12 @@
 """Per-task 2D sequences and labels for movement grading.
 
-One cache file per task ({root}/grading/seq2d_{task}.npz) holding, for every rep in rep_review_v5.csv,
+One cache file per task ({GRADING_ROOT}/cache/seq2d_{task}.npz) holding, for every rep in rep_review_v5.csv,
 the child's OpenPose BODY_25 track in each camera, untrimmed (grading needs no sync).
 
 The child's track comes from Aligned_v5 (align_cameras.py's cross-camera choice) where that file
 exists; for reps that failed sync it falls back to each camera's longest track (source = 'longest').
 
-    python analysis/grading/data.py --tasks B2 B4
+    python grading/data.py --tasks B2 B4
 """
 import argparse
 import json
@@ -17,10 +17,20 @@ import numpy as np
 import pandas as pd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+REPO = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(REPO, "korea_gt"))
 
+# Inputs (read only): the Korea data set -- rep_review_v5.csv, {set}/Aligned_v5, {set}/GT3D_v5, raw JSONs.
 KOREA_ROOT = os.environ.get("KOREA_ROOT", "/Volumes/Sandisk_SSD/MotorDevelopment/Korea")
+# Outputs: everything the grading work writes, apart from the Korea data and the retraining runs.
+GRADING_ROOT = os.environ.get("GRADING_ROOT", os.path.join(os.path.dirname(KOREA_ROOT), "MovementGrading"))
+CACHE = os.path.join(GRADING_ROOT, "cache")             # seq2d_{task}.npz, seq3d_{task}.npz (rebuilt from Korea on demand)
+INFERENCE = os.path.join(GRADING_ROOT, "inference")     # {name}/{stub}.npz: one folder per pose model (mb_base, ...)
+RESULTS = os.path.join(GRADING_ROOT, "results")         # score tables and out-of-fold predictions
+COLAB = os.path.join(GRADING_ROOT, "colab")             # subset file and job script for the Colab mesh runs
+if os.path.isdir(os.path.dirname(GRADING_ROOT)):        # i.e. the drive is mounted
+    for _d in (CACHE, INFERENCE, RESULTS, COLAB):
+        os.makedirs(_d, exist_ok=True)
 LABELS = ["Bad", "Good", "Perfect"]
 
 
@@ -76,8 +86,7 @@ def build(task, root=KOREA_ROOT):
         meta.append(dict(stub=r.stub, child=r.child, rep=int(r.rep), label=r.label, y=int(r.y), split=r.split,
                          has3d=r.stage_failed == "usable", source=source,
                          n_tracks1=nt[0], n_tracks2=nt[1], n_tracks3=nt[2]))
-    os.makedirs(os.path.join(root, "grading"), exist_ok=True)
-    path = os.path.join(root, "grading", f"seq2d_{task}.npz")
+    path = os.path.join(CACHE, f"seq2d_{task}.npz")
     np.savez_compressed(path, meta=json.dumps(meta), **out)
     m = pd.DataFrame(meta)
     print(f"{task}: {len(m)}/{len(df)} reps -> {path}; source {m.source.value_counts().to_dict()}")
@@ -112,7 +121,7 @@ def build3d(task, root=KOREA_ROOT, gt3d="GT3D_v5"):
         lat = ax[:, [0, 1]]
         out[f"{r.stub}/cam_lateral"] = (lat / np.linalg.norm(lat, axis=1, keepdims=True)).astype(np.float32)
         meta.append(dict(stub=r.stub, child=r.child, rep=int(r.rep), label=r.label, y=int(r.y), split=r.split))
-    path = os.path.join(root, "grading", f"seq3d_{task}.npz")
+    path = os.path.join(CACHE, f"seq3d_{task}.npz")
     np.savez_compressed(path, meta=json.dumps(meta), **out)
     print(f"{task}: {len(meta)}/{len(df)} reps with triangulated 3D -> {path}")
     return path
@@ -120,7 +129,7 @@ def build3d(task, root=KOREA_ROOT, gt3d="GT3D_v5"):
 
 def load3d(task, root=KOREA_ROOT):
     """(meta DataFrame, {stub: dict(X, valid, xy, conf)})."""
-    path = os.path.join(root, "grading", f"seq3d_{task}.npz")
+    path = os.path.join(CACHE, f"seq3d_{task}.npz")
     if not os.path.exists(path):
         build3d(task, root)
     z = np.load(path, allow_pickle=True)
@@ -131,7 +140,7 @@ def load3d(task, root=KOREA_ROOT):
 
 def load(task, root=KOREA_ROOT):
     """(meta DataFrame, {stub: {cam: (xy (T,25,2), score (T,25))}})."""
-    path = os.path.join(root, "grading", f"seq2d_{task}.npz")
+    path = os.path.join(CACHE, f"seq2d_{task}.npz")
     if not os.path.exists(path):
         build(task, root)
     z = np.load(path, allow_pickle=True)

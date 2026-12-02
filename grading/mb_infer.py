@@ -3,14 +3,14 @@
 Input per camera is the pipeline's own H36M-17 2D (GT3D npz 'h36m_2d'), missing joints filled as step_2a does;
 inference is compare_pose_vs_mesh.run_pose (243-frame windows, flip-averaged).  One file per rep, resumable:
 
-    {root}/grading/{name}/{stub}.npz
+    {GRADING_ROOT}/inference/{name}/{stub}.npz
         P        (3, T, 17, 3)  model output per camera: root-relative, normalised, camera axes (x right, y down, z depth)
         h36m_2d  (3, T, 17, 3)  the 2D it was given (px, confidence)
         X        (T, 17, 3)     triangulated H36M joints, floor frame as (lateral, up, depth) metres  -- the oracle
         valid    (T, 17)        joints the triangulation has
         R_cam_to_floor (3,3,3)  rotation taking camera c's axes to (lateral, up, depth)
 
-    python analysis/grading/mb_infer.py --tasks B2 B4 [--model pose] [--name mb_base]
+    python grading/mb_infer.py --tasks B2 B4 [--model pose] [--name mb_base]
 """
 import argparse
 import os
@@ -28,7 +28,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", nargs="+", default=["B2", "B4"])
     ap.add_argument("--model", default="pose", help="compare_pose_vs_mesh.POSE_MODELS key")
-    ap.add_argument("--name", default="mb_base", help="output folder under {root}/grading")
+    ap.add_argument("--name", default="mb_base", help="output folder under {GRADING_ROOT}/inference")
     ap.add_argument("--gt3d", default="GT3D_v5")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--root", default=D.KOREA_ROOT)
@@ -37,7 +37,7 @@ def main():
     import compare_pose_vs_mesh as C
     torch.set_num_threads(a.threads)
     model, maxlen = C.load_pose(a.model)
-    out = os.path.join(a.root, "grading", a.name)
+    out = os.path.join(D.INFERENCE, a.name)
     os.makedirs(out, exist_ok=True)
     df = D.rep_table(a.root)
     df = df[df.task_id.isin(a.tasks)]

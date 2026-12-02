@@ -9,7 +9,7 @@ Same reps (those with triangulated 3D), same H36M joints (head-top dropped), sam
   oracle    the triangulated H36M joints, body-yaw, with vertical root motion only (like-for-like with MB)
 Trained on the front camera, or on all three pooled; scored on each camera.
 
-    python analysis/grading/mb_arm.py --tasks B2 B4 [--name mb_base]
+    python grading/mb_arm.py --tasks B2 B4 [--name mb_base]
 """
 import argparse
 import os
@@ -64,7 +64,7 @@ def prepare(task, name, root):
     feat = {k: [] for k in ("2D", "MB", "oracle")}
     seq = {k: [] for k in ("2D", "MB", "oracle")}
     for r in df.itertuples():
-        path = os.path.join(root, "grading", name, r.stub + ".npz")
+        path = os.path.join(D.INFERENCE, name, r.stub + ".npz")
         if not os.path.exists(path):
             continue
         z = np.load(path)
@@ -195,11 +195,11 @@ def run_task(task, name, repeats, root):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", nargs="+", default=["B2", "B4"])
-    ap.add_argument("--name", default="mb_base", help="mb_infer.py output folder under {root}/grading")
+    ap.add_argument("--name", default="mb_base", help="mb_infer.py output folder under {GRADING_ROOT}/inference")
     ap.add_argument("--repeats", type=int, default=2)
     ap.add_argument("--root", default=D.KOREA_ROOT)
     a = ap.parse_args()
-    out = os.path.join(a.root, "grading")
+    out = D.RESULTS
     for task in a.tasks:
         t, c, oof = run_task(task, a.name, a.repeats, a.root)
         t.to_csv(os.path.join(out, f"{a.name}_{task}.csv"), index=False)

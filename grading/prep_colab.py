@@ -1,11 +1,11 @@
 """Prepare the Colab run that gives the mesh arms for grading: base MotionBERT-Mesh (step 4) and a refined formulation.
 
-Writes to {root}/grading/colab/:
+Writes to {GRADING_ROOT}/colab/:
     grading_{tasks}.json     run_korea.py --subset file: every rep of the tasks that is usable in the GT3D build
     run_grading_mesh.sh      the Colab job (Drive paths at the top; launch lines in its header)
     upload_list.txt          the GT3D subject folders the run needs on Drive
 
-    python analysis/grading/prep_colab.py --tasks B2 B4 [--config C19]
+    python grading/prep_colab.py --tasks B2 B4 [--config C19]
 """
 import argparse
 import json
@@ -42,7 +42,7 @@ set -eo pipefail
 DRIVE_GT3D="/content/drive/MyDrive/MotorDevelopment/Data/Korea/@SET0@/@GT3D@"
 export MB_DIR="/content/drive/MyDrive/MotorDevelopment/MotionBERT"
 export MODELS_DIR="/content/drive/MyDrive/MotorDevelopment/models"
-RUNS="/content/drive/MyDrive/MotorDevelopment/Data/finetune_runs/grading_run2"
+RUNS="/content/drive/MyDrive/MotorDevelopment/MovementGrading"
 REPO=/content/Korea_db                # the repo checkout
 FT_CKPT=""                            # e.g. .../finetune_runs/v5_kept/best.bin ; empty = skip the fine-tuned run
 BATCH=1024                            # step_2a windows per forward pass; lower it if the GPU runs out of memory
@@ -153,7 +153,7 @@ def main():
             n += 1
     sets = sorted({c[0] for c in trials})
     tag = "".join(a.tasks)
-    out = os.path.join(a.root, "grading", "colab")
+    out = D.COLAB
     os.makedirs(out, exist_ok=True)
     sub = dict(name=f"grading_{tag}",
                criteria=dict(tasks=a.tasks, gt3d=a.gt3d, rule="every rep of the tasks that is usable in the GT3D build",
