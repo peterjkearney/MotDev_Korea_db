@@ -14,6 +14,12 @@ forgetting.  Checkpoints keep step_2a's format ({'model': state_dict}); best.bin
 
     python3 training/finetune.py --train .../FinetuneData/train.npz --dev .../FinetuneData/dev.npz --out <dir>
     python3 training/finetune.py ... --smoke             # a few CPU batches, no mixing: does it run and learn
+    python3 training/finetune.py ... --init-from <run>/epoch_1.bin --lr-backbone 4e-5    # branch an arm off a run
+
+--init-from continues from one of this script's own checkpoints: training starts at the epoch after the saved one
+(or --start-epoch), the learning rates start already decayed for the epochs done, and the saved dev score stands
+in for the before-training scoring.  The optimiser state is not in the checkpoint, so AdamW's moments restart (a
+frozen-backbone epoch 1 leaves none for the backbone anyway), and the batch order differs from the original run.
 
 MotionBERT's own data (mesh_det_h36m.pkl, mesh_det_pw3d.pkl) must sit in --data-root next to the SMPL files
 (MB_DIR/data/mesh by default), where its readers look for both.
@@ -54,6 +60,13 @@ CFG = os.path.join(MB_DIR, 'configs', 'mesh', 'MB_ft_pw3d.yaml')
 CKPT = os.path.join(MB_DIR, 'checkpoint', 'mesh', 'FT_MB_release_MB_ft_pw3d', 'best_epoch.bin')
 # Korea dev scoring: the targets' eval joints (Nose, Head out -- build_child_gt's eval mask)
 EVAL_JOINTS = torch.tensor([i not in (9, 10) for i in range(17)])
+
+
+def save_atomic(obj, path):
+    """torch.save via a temp file + os.replace: a run killed mid-write leaves the old file, not a broken one."""
+    tmp = path + '.tmp'
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
 
 
 def to(dev, gt):
@@ -154,6 +167,10 @@ def main():
     ap.add_argument('--dev', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--ckpt', default=CKPT, help='starting weights (step_2a format)')
+    ap.add_argument('--init-from', default='', help="continue from this script's own epoch_N.bin / best.bin: "
+                                                    'starts at epoch N+1, skips the before-training scoring')
+    ap.add_argument('--start-epoch', type=int, default=0, help='with --init-from: first epoch to train '
+                                                               "(default: the checkpoint's epoch + 1)")
     ap.add_argument('--data-root', default=os.path.join(MB_DIR, 'data', 'mesh'))
     ap.add_argument('--mix', default='h36m,pw3d', help="MotionBERT's own sets mixed in ('none' for Korea only)")
     ap.add_argument('--mix-every', type=int, default=2, help='one mixed batch every N Korea batches')
@@ -201,7 +218,12 @@ def main():
     args.clip_len = opts.clip_len
     model = MeshRegressor(args, backbone=load_backbone(args), dim_rep=args.dim_rep, hidden_dim=args.hidden_dim,
                           dropout_ratio=args.dropout)
-    ck = torch.load(opts.ckpt, map_location='cpu')
+    ck = torch.load(opts.init_from or opts.ckpt, map_location='cpu')
+    start = 1
+    if opts.init_from:
+        start = opts.start_epoch or int(ck.get('epoch', 0)) + 1
+        print(f'init from {opts.init_from} (saved epoch {ck.get("epoch")}): training epochs {start}-{opts.epochs}',
+              flush=True)
     model.load_state_dict({k.replace('module.', ''): v for k, v in ck['model'].items()}, strict=True)
     model.to(dev)
     body = KidBody().to(dev)
@@ -209,7 +231,7 @@ def main():
     seqs = None
     if opts.smoke:
         seqs = np.arange(6)
-        opts.epochs = 2
+        opts.epochs = max(2, start)                       # --init-from: one epoch past the checkpoint
     tr = KoreaClips(opts.train, opts.clip_len, opts.stride, flip=not opts.no_flip, max_proj_px=opts.max_proj_px, seqs=seqs,
                     exclude_source=[x for x in opts.exclude_source.split(',') if x])
     dv = KoreaClips(opts.dev, opts.clip_len, opts.clip_len, flip=False, max_proj_px=1e9, min_ok_frac=0.0,
@@ -253,8 +275,10 @@ def main():
             mix_iters[name][1] = iter(dl_)
             return next(mix_iters[name][1])
 
-    opt = torch.optim.AdamW([{'params': model.backbone.parameters(), 'lr': opts.lr_backbone},
-                             {'params': model.head.parameters(), 'lr': opts.lr_head}], weight_decay=args.weight_decay)
+    decay0 = args.lr_decay ** (start - 1)               # --init-from: the rates as if epochs 1..start-1 had run
+    opt = torch.optim.AdamW([{'params': model.backbone.parameters(), 'lr': opts.lr_backbone * decay0},
+                             {'params': model.head.parameters(), 'lr': opts.lr_head * decay0}],
+                            weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=args.lr_decay)
     history = []
 
@@ -273,11 +297,26 @@ def main():
         return m
 
     t0 = time.time()
-    best = report(0, t0)                                   # the released model: the number to beat
-    torch.save({'model': model.state_dict(), 'epoch': 0, 'dev': best}, os.path.join(opts.out, 'best.bin'))
+    hist_path = os.path.join(opts.out, 'history.json')
+    if opts.init_from and ck.get('dev'):               # already scored when it was saved
+        best = dict(ck['dev'])
+        if os.path.exists(hist_path):                  # resuming into the same run: keep its earlier epochs
+            history.extend(h for h in json.load(open(hist_path)) if h['epoch'] < start - 1)
+        history.append(best)
+        print(f'   starting point: epoch {best.get("epoch")} dev LOO {best["loo"]:.1f} mm, PA {best["loo_pa"]:.1f} '
+              f'(from the checkpoint) | lr backbone {opt.param_groups[0]["lr"]:.3g}, head {opt.param_groups[1]["lr"]:.3g}',
+              flush=True)
+    else:
+        best = report(start - 1, t0)                       # the starting model: the number to beat
+    best_path = os.path.join(opts.out, 'best.bin')
+    earlier = [h for h in history if h['epoch'] < start - 1]
+    if earlier and os.path.exists(best_path) and min(h['loo'] for h in earlier) < best['loo']:
+        best = min(earlier, key=lambda h: h['loo'])    # this run's best.bin already holds an earlier, better epoch
+    else:
+        save_atomic({'model': model.state_dict(), 'epoch': start - 1, 'dev': best}, best_path)
     mix_names = list(mix_iters)
     step = 0
-    for epoch in range(1, opts.epochs + 1):
+    for epoch in range(start, opts.epochs + 1):
         frozen = epoch <= opts.freeze_backbone_epochs
         for p in model.backbone.parameters():
             p.requires_grad = not frozen
@@ -325,10 +364,10 @@ def main():
                 t_mark, wait = time.time(), 0.0
         sched.step()
         m = report(epoch, t0)
-        torch.save({'model': model.state_dict(), 'epoch': epoch, 'dev': m}, os.path.join(opts.out, f'epoch_{epoch}.bin'))
+        save_atomic({'model': model.state_dict(), 'epoch': epoch, 'dev': m}, os.path.join(opts.out, f'epoch_{epoch}.bin'))
         if m['loo'] < best['loo']:
             best = m
-            torch.save({'model': model.state_dict(), 'epoch': epoch, 'dev': m}, os.path.join(opts.out, 'best.bin'))
+            save_atomic({'model': model.state_dict(), 'epoch': epoch, 'dev': m}, os.path.join(opts.out, 'best.bin'))
             print(f'   new best (dev LOO {m["loo"]:.1f} mm) -> best.bin', flush=True)
 
 

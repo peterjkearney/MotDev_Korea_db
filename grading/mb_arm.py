@@ -8,8 +8,12 @@ Same reps (those with triangulated 3D), same H36M joints (head-top dropped), sam
             motion comes from the same camera's 2D.
   oracle    the triangulated H36M joints, body-yaw, with vertical root motion only (like-for-like with MB)
 Trained on the front camera, or on all three pooled; scored on each camera.
+Mesh skeletons from the pipeline (mesh_import.py: raw MotionBERT-Mesh, a refined formulation) go in as further
+models; they are placed in space, so their own vertical root motion is used.  Several --name = one run on the reps
+they all have, same folds, with paired contrasts between the models (later minus earlier).
 
     python grading/mb_arm.py --tasks B2 B4 [--name mb_base]
+    python grading/mb_arm.py --tasks B2 B4 --name mb_base mesh_base mesh_C19
 """
 import argparse
 import os
@@ -57,18 +61,20 @@ def nmpjpe(P, G, valid):
     return 1000 * np.linalg.norm(s * P[m] - G[m], axis=1).mean()
 
 
-def prepare(task, name, root):
+def prepare(task, names, root):
+    """Features and network inputs of every rep that every model in `names` has, for 2D, each model and the oracle."""
     df = D.rep_table(root)
     df = df[df.task_id == task]
     rows, err = [], []
-    feat = {k: [] for k in ("2D", "MB", "oracle")}
-    seq = {k: [] for k in ("2D", "MB", "oracle")}
+    kinds = ["2D", *names, "oracle"]
+    feat, seq = {k: [] for k in kinds}, {k: [] for k in kinds}
     for r in df.itertuples():
-        path = os.path.join(D.INFERENCE, name, r.stub + ".npz")
-        if not os.path.exists(path):
+        paths = [os.path.join(D.INFERENCE, n, r.stub + ".npz") for n in names]
+        if not all(os.path.exists(q) for q in paths):
             continue
-        z = np.load(path)
-        h, P, X, valid, Rcf = z["h36m_2d"], z["P"], z["X"], z["valid"], z["R_cam_to_floor"]
+        zs = [np.load(q) for q in paths]
+        z = zs[0]
+        h, X, valid, Rcf = z["h36m_2d"], z["X"], z["valid"], z["R_cam_to_floor"]
         n2 = [F.normalise(h[c, :, :, :2], h[c, :, :, 2], lay=L) for c in CAMS]
         if any(n is None for n in n2):
             continue
@@ -76,56 +82,68 @@ def prepare(task, name, root):
         no = F.normalise_seq(Xb, valid, min_scale=0.05, lay=L)
         if no is None:
             continue
-        nm, e = [], []
-        every = np.ones(P.shape[1:3], bool)
-        for c in CAMS:
-            Pf = P[c] @ Rcf[c].T                            # camera axes -> (lateral, up, depth)
-            e.append(nmpjpe(Pf, X, valid))
-            lo, hi = n2[c][2]["span"]
-            Pb = turn(Pf, body_lateral(Pf, every))[lo:hi + 1]
-            n = F.normalise_seq(Pb, every[lo:hi + 1], min_scale=1e-4, lay=L)
-            if n is None:
+        per_model, e = [], []
+        for zm in zs:
+            P = zm["P"]
+            own_root = "own_root" in zm.files and bool(zm["own_root"])
+            nm = []
+            for c in CAMS:
+                ok = (zm["Pvalid"][c] if "Pvalid" in zm.files else np.ones(P.shape[1], bool))[:, None] & np.ones(17, bool)
+                Pf = P[c] @ Rcf[c].T                        # camera axes -> (lateral, up, depth)
+                e.append(nmpjpe(Pf, X, valid & ok))
+                lo, hi = n2[c][2]["span"]
+                Pb = turn(Pf, body_lateral(Pf, ok))[lo:hi + 1]
+                n = F.normalise_seq(Pb, ok[lo:hi + 1], min_scale=1e-4, lay=L)
+                if n is None or len(n[0]) != hi - lo + 1:   # the model's frames must be the 2D's frames
+                    break
+                # root path: the model's own vertical motion if it is placed in space, else the same camera's 2D
+                up = n[1][:, 1] if own_root else n2[c][1][:, 1]
+                nm.append((n[0], np.column_stack([np.zeros(len(up)), up, np.zeros(len(up))])))
+            if len(nm) < 3:
                 break
-            nm.append((n[0], np.column_stack([np.zeros(len(n[0])), n2[c][1][:, 1], np.zeros(len(n[0]))])))
-        if len(nm) < 3:
+            per_model.append(nm)
+        if len(per_model) < len(names):
             continue
         rows.append(r); err.append(e)
         o = (no[0], vertical_only(no[1]))
         feat["2D"].append([list(F.rep_features(*n[:2], lay=L).values()) for n in n2])
         seq["2D"].append([F.resample(*n[:2]) for n in n2])
-        feat["MB"].append([list(F.rep_features(*n, lay=L).values()) for n in nm])
-        seq["MB"].append([F.resample(*n) for n in nm])
+        for name, nm in zip(names, per_model):
+            feat[name].append([list(F.rep_features(*n, lay=L).values()) for n in nm])
+            seq[name].append([F.resample(*n) for n in nm])
         feat["oracle"].append(list(F.rep_features(*o, lay=L).values()))
         seq["oracle"].append(F.resample(*o))
     m = pd.DataFrame(rows).reset_index(drop=True)
     X = {"RF": {k: np.array(v, float) for k, v in feat.items()}, "CNN": {k: np.array(v) for k, v in seq.items()}}
-    return m, X, np.array(err)
+    return m, X, np.array(err).reshape(len(rows), len(names), 3)
 
 
-def run_task(task, name, repeats, root):
-    m, X, err = prepare(task, name, root)
+def run_task(task, names, repeats, root, models=MODELS):
+    m, X, err = prepare(task, names, root)
     cv = (m.split != "test").values
     m = m[cv].reset_index(drop=True)
     X = {mod: {k: v[cv] for k, v in d.items()} for mod, d in X.items()}
     y, g = m.y.values, m.child.values
     N = len(y)
-    print(f"\n================ {task}  ({name}) ================")
+    views = ["2D", *names]
+    print(f"\n================ {task}  ({', '.join(names)}) ================")
     print(f"CV set: {N} reps, {m.child.nunique()} children; Bad/Good/Perfect = {np.bincount(y, minlength=K).tolist()}")
-    print("MotionBERT vs triangulated joints, root-relative, scale removed (N-MPJPE, mm), median over reps: "
-          + ", ".join(f"cam{c + 1} {np.nanmedian(err[cv][:, c]):.0f}" for c in CAMS))
+    print("model vs triangulated joints, root-relative, scale removed (N-MPJPE, mm), median over reps:")
+    for i, name in enumerate(names):
+        print(f"  {name:<12}" + ", ".join(f"cam{c + 1} {np.nanmedian(err[cv][:, i, c]):.0f}" for c in CAMS))
 
     trains = ["cam1", "all"]
     probs = {}
-    for mod in MODELS:
-        for kind in ("2D", "MB"):
+    for mod in models:
+        for kind in views:
             for tr_name in trains:
                 for c in CAMS:
                     probs[(mod, kind, tr_name, c)] = np.zeros((N, K))
         probs[(mod, "oracle", "-", 0)] = np.zeros((N, K))
     for rep in range(repeats):
         for tr, te in StratifiedGroupKFold(5, shuffle=True, random_state=rep).split(y, y, g):
-            for mod, fit in MODELS.items():
-                for kind in ("2D", "MB"):
+            for mod, fit in models.items():
+                for kind in views:
                     A = X[mod][kind]
                     for tr_name in trains:
                         if tr_name == "all":
@@ -152,8 +170,8 @@ def run_task(task, name, repeats, root):
         return qwk(probs[(mod, "oracle", "-", 0)], ii)
 
     rows = []
-    for mod in MODELS:
-        for kind in ("2D", "MB"):
+    for mod in models:
+        for kind in views:
             for tr_name in trains:
                 rows.append(dict(task=task, model=mod, input=kind, train=tr_name,
                                  front=round(front(mod, kind, tr_name), 3), off_axis=round(off(mod, kind, tr_name), 3)))
@@ -166,24 +184,32 @@ def run_task(task, name, repeats, root):
     kids = np.unique(g)
     idx = {k: np.flatnonzero(g == k) for k in kids}
     draws = [np.concatenate([idx[k] for k in rng.choice(kids, len(kids))]) for _ in range(1000)]
-    contrasts = {
-        "front, front-trained: MB minus 2D": lambda mod, ii: front(mod, "MB", "cam1", ii) - front(mod, "2D", "cam1", ii),
-        "off-axis, front-trained: MB minus 2D": lambda mod, ii: off(mod, "MB", "cam1", ii) - off(mod, "2D", "cam1", ii),
-        "off-axis, trained on all cams: MB minus 2D": lambda mod, ii: off(mod, "MB", "all", ii) - off(mod, "2D", "all", ii),
-        "MB front-trained: off-axis minus front": lambda mod, ii: off(mod, "MB", "cam1", ii) - front(mod, "MB", "cam1", ii),
-        "2D front-trained: off-axis minus front": lambda mod, ii: off(mod, "2D", "cam1", ii) - front(mod, "2D", "cam1", ii),
-        "front: oracle minus MB (front-trained)": lambda mod, ii: orc(mod, ii) - front(mod, "MB", "cam1", ii),
-        "off-axis: oracle minus MB (front-trained)": lambda mod, ii: orc(mod, ii) - off(mod, "MB", "cam1", ii),
-        "off-axis: oracle minus MB (trained on all cams)": lambda mod, ii: orc(mod, ii) - off(mod, "MB", "all", ii),
-    }
+    contrasts = {"2D front-trained: off-axis minus front": lambda mod, ii: off(mod, "2D", "cam1", ii) - front(mod, "2D", "cam1", ii)}
+    for a in names:
+        contrasts.update({
+            f"front, front-trained: {a} minus 2D": lambda mod, ii, a=a: front(mod, a, "cam1", ii) - front(mod, "2D", "cam1", ii),
+            f"off-axis, front-trained: {a} minus 2D": lambda mod, ii, a=a: off(mod, a, "cam1", ii) - off(mod, "2D", "cam1", ii),
+            f"off-axis, trained on all cams: {a} minus 2D": lambda mod, ii, a=a: off(mod, a, "all", ii) - off(mod, "2D", "all", ii),
+            f"{a} front-trained: off-axis minus front": lambda mod, ii, a=a: off(mod, a, "cam1", ii) - front(mod, a, "cam1", ii),
+            f"front: oracle minus {a} (front-trained)": lambda mod, ii, a=a: orc(mod, ii) - front(mod, a, "cam1", ii),
+            f"off-axis: oracle minus {a} (front-trained)": lambda mod, ii, a=a: orc(mod, ii) - off(mod, a, "cam1", ii),
+            f"off-axis: oracle minus {a} (trained on all cams)": lambda mod, ii, a=a: orc(mod, ii) - off(mod, a, "all", ii),
+        })
+    for i, a in enumerate(names):                                # later model minus earlier model
+        for b in names[i + 1:]:
+            contrasts.update({
+                f"front, front-trained: {b} minus {a}": lambda mod, ii, a=a, b=b: front(mod, b, "cam1", ii) - front(mod, a, "cam1", ii),
+                f"off-axis, front-trained: {b} minus {a}": lambda mod, ii, a=a, b=b: off(mod, b, "cam1", ii) - off(mod, a, "cam1", ii),
+                f"off-axis, trained on all cams: {b} minus {a}": lambda mod, ii, a=a, b=b: off(mod, b, "all", ii) - off(mod, a, "all", ii),
+            })
     print("\npaired contrasts in QWK (bootstrap over children, 95% interval):")
     crow = []
     for cname, fn in contrasts.items():
-        for mod in MODELS:
+        for mod in models:
             point = fn(mod, np.arange(N))
             dd = np.array([fn(mod, ii) for ii in draws])
             lo, hi = np.percentile(dd, [2.5, 97.5])
-            print(f"  {cname:<48} {mod:>3}  {point:+.3f}  [{lo:+.3f}, {hi:+.3f}]")
+            print(f"  {cname:<58} {mod:>3}  {point:+.3f}  [{lo:+.3f}, {hi:+.3f}]")
             crow.append(dict(task=task, contrast=cname, model=mod, diff=round(point, 3), lo=round(lo, 3), hi=round(hi, 3)))
     oof = m[["stub", "child", "label", "y"]].copy()
     for (mod, kind, tr_name, c), p in probs.items():
@@ -195,17 +221,30 @@ def run_task(task, name, repeats, root):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", nargs="+", default=["B2", "B4"])
-    ap.add_argument("--name", default="mb_base", help="mb_infer.py output folder under {GRADING_ROOT}/inference")
+    ap.add_argument("--name", nargs="+", default=["mb_base"],
+                    help="inference folders under {GRADING_ROOT}/inference (mb_infer.py, mesh_import.py); several = "
+                         "scored together on the reps they all have, with paired contrasts between them")
+    ap.add_argument("--tag", default=None, help="output file prefix (default: the name, or 'arms' for several)")
+    ap.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))
     ap.add_argument("--repeats", type=int, default=2)
+    ap.add_argument("--limit", type=int, default=None, help="smoke test: only the first N children")
     ap.add_argument("--root", default=D.KOREA_ROOT)
     a = ap.parse_args()
     out = D.RESULTS
+    tag = a.tag or (a.name[0] if len(a.name) == 1 else "arms")
+    if a.limit:
+        have = {f[:-4] for f in os.listdir(os.path.join(D.INFERENCE, a.name[0]))}
+        d0 = D.rep_table(a.root)
+        keep = set(sorted(d0[d0.stub.isin(have) & d0.task_id.isin(a.tasks)].child.unique())[:a.limit])
+        rt = D.rep_table
+        D.rep_table = lambda root=D.KOREA_ROOT: (lambda d: d[d.child.isin(keep)])(rt(root))
+        tag += "_smoke"
     for task in a.tasks:
-        t, c, oof = run_task(task, a.name, a.repeats, a.root)
-        t.to_csv(os.path.join(out, f"{a.name}_{task}.csv"), index=False)
-        c.to_csv(os.path.join(out, f"{a.name}_contrasts_{task}.csv"), index=False)
-        oof.to_csv(os.path.join(out, f"oof_{a.name}_{task}.csv"), index=False)
-        print(f"wrote {out}/{a.name}_{task}.csv, {a.name}_contrasts_{task}.csv, oof_{a.name}_{task}.csv")
+        t, c, oof = run_task(task, a.name, a.repeats, a.root, {k: MODELS[k] for k in a.models})
+        t.to_csv(os.path.join(out, f"{tag}_{task}.csv"), index=False)
+        c.to_csv(os.path.join(out, f"{tag}_contrasts_{task}.csv"), index=False)
+        oof.to_csv(os.path.join(out, f"oof_{tag}_{task}.csv"), index=False)
+        print(f"wrote {out}/{tag}_{task}.csv, {tag}_contrasts_{task}.csv, oof_{tag}_{task}.csv", flush=True)
 
 
 if __name__ == "__main__":

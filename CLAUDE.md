@@ -24,7 +24,9 @@ the GPU busy:
 ## Colab notebook gotchas
 - Launch background jobs on their own `!` line: `!setsid nohup <cmd> < /dev/null > <log> 2>&1 &`. Never put
   `a && setsid nohup b &` on one line (the cell hangs), and never `cd X && ...` before it.
-- In a `!` line, an unknown `$k` makes IPython skip all `{VAR}` substitution: use `$$k` in shell loops.
+- In a `!` line that uses Python `{VAR}` substitution, an unknown `$k` makes IPython skip all of it: write shell
+  loop variables as `$$k` there. In a line with no Python substitution (only shell variables such as `$D`), `$$`
+  reaches the shell as its PID: use plain `$k`.
 - Use `MyDrive` paths (no space) and quote Drive paths.
 - Before relaunching a job, check it isn't already running (`pgrep -f <script>`): a job has been started twice by
   re-running a launch cell.
