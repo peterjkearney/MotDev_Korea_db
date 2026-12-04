@@ -20,6 +20,7 @@ SCRIPT = r'''#!/bin/bash
 # Base MotionBERT-Mesh skeleton (step 4) and @CONFIG@, with the released checkpoint; optionally again with a fine-tuned one.
 #
 # Launch from a notebook, each on its own line (never chained with && or after a cd):
+# To stop it:  !pkill -f "run_grading_mes[h]"   !pkill -f "run_korea.p[y]"   !pkill -f "pipeline/step_[0-9]"   !pkill -f "sleep 900"
 #   !pgrep -fa run_grading_mesh || echo "not running"            # check first: do not start it twice
 #   !setsid nohup bash "<Drive folder>/run_grading_mesh.sh" < /dev/null > /content/grading_mesh.log 2>&1 &
 #   !grep -a "^#####\|min\]\|FAILED\|projected\|saved" /content/grading_mesh.log | tail -20
@@ -74,24 +75,31 @@ restore() {   # $1 = run name: after a new VM, pick up where the last save left 
 stage() {     # run_korea.py on the subset, in the current BIOCV_OUT
   python3 datasets/korea/run_korea.py --gt3d $GT3D --subset $SUBSET "$@" 2>&1 | tee -a $BIOCV_OUT/run.log
 }
-pick_device() {   # one rep (3 cameras) of @CONFIG@ on each device, in a scratch copy
+pick_device() {   # one rep (3 cameras) of @CONFIG@ on each device, in a scratch copy; solver seconds only, not start-up
   [ -n "$DEVICE" ] && return 0
   if ! python3 -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)"; then DEVICE=cpu; return 0; fi
   read U A < <(python3 -c "import json; t = json.load(open('$SUBSET'))['trials']; u = sorted(t)[0]; print(u, t[u][0])")
   for d in cuda cpu; do
     B=$WORK/bench_$d; rm -rf $B; mkdir -p $B/$U
     cp $BIOCV_OUT/*.npz $B/; find $BIOCV_OUT/$U -maxdepth 1 -type f -exec cp {} $B/$U/ \;; cp -r $BIOCV_OUT/$U/$A $B/$U/
-    t0=$(date +%s)
-    BIOCV_OUT=$B python3 step_4b_refine.py --user $U --action $A --configs @CONFIG@ --device $d | grep -a " ok, \|FAILED" || true
-    eval "T_$d=$(( $(date +%s) - t0 ))"
+    rm -rf $B/$U/$A/Analysis/PnP/openpose/@CONFIG@          # on a resumed run the rep is already done: time it afresh
+    BIOCV_OUT=$B python3 step_4b_refine.py --user $U --action $A --configs @CONFIG@ --device $d > $B/bench.log 2>&1 || true
+    grep -a " ok, \|FAILED" $B/bench.log || true
+    n=$(grep -ac " ok, " $B/bench.log || true)
+    if [ "$n" -gt 0 ]; then                                  # mean seconds per camera, from the step's own timing
+      eval "T_$d=$(grep -a ' ok, ' $B/bench.log | sed 's/.* \([0-9]*\) s$/\1/' | awk -v n=$n '{s += $1} END {print int(s / n + 0.5)}')"
+    else
+      eval "T_$d=999999"; echo "step_4b bench on $d produced no camera -- see $B/bench.log"
+    fi
   done
   if [ $T_cuda -le $T_cpu ]; then DEVICE=cuda; T=$T_cuda; else DEVICE=cpu; T=$T_cpu; fi
-  echo "##### step_4b on one rep: cuda $T_cuda s, cpu $T_cpu s -> $DEVICE;" \
-       "projected $(python3 -c "print(round($T / 3 * $N_CAMS / $SHARDS / 3600, 1))") h for $N_CAMS cameras in $SHARDS processes"
+  [ $T -lt 999999 ] || { echo "step_4b bench failed on both devices"; exit 1; }
+  echo "##### step_4b seconds per camera on one rep: cuda $T_cuda, cpu $T_cpu -> $DEVICE;" \
+       "projected $(python3 -c "print(round($T * $N_CAMS / $SHARDS / 3600, 1))") h for all $N_CAMS cameras in $SHARDS processes"
 }
 refine() {    # $1 = run name: @CONFIG@ in parallel, saved every 15 min, then scoring and tables
   pick_device
-  ( while sleep 900; do save $1 > /dev/null; done ) & SAVER=$!
+  ( exec 9>&-; while sleep 900; do save $1 > /dev/null; done ) & SAVER=$!     # 9>&-: the saver must not hold the run lock
   stage --from step_4b --configs @CONFIG@ --shards $SHARDS --device $DEVICE || true
   kill $SAVER 2> /dev/null || true; wait $SAVER 2> /dev/null || true
   save $1

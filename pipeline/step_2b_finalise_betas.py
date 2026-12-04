@@ -3,7 +3,10 @@
 
 Body shape (the 10 betas) is fixed per camera as the median of step_2a's
 per-frame betas over confident frames (mean 2D confidence over the 17 joints
-above 0.7).
+above 0.7).  A camera with no such frame (an off-axis view that only just
+misses the gate) falls back to its most confident --fallback-frac of frames
+(default 10%, at least 5) and says so in the output ('fallback'); before
+2026-12-03 such a camera failed and got no skeleton from step_3 and step_4.
 
     reads   {OUT_DIR}/{user}/{action}/Analysis/keypoints/{detector}/{cam}_2d.npz
             {OUT_DIR}/{user}/{action}/Analysis/mesh/{detector}/{cam}_betas.npz
@@ -36,16 +39,25 @@ def finalise(user, action, camera, args):
     """One camera -> {cam}_final_betas.npz.  Returns a summary line."""
     conf = np.load(_twod_path(user, action, args.detector, camera))['h36m_2d'][:, :, 2]
     all_betas = np.load(_betas_path(user, action, args.detector, camera))['betas']
-    gate = conf.mean(axis=1) > args.conf_gate
-    if not gate.any():
-        # An empty median would be NaN and poison every downstream frame.
-        raise ValueError(f'no frame has mean 2D confidence above {args.conf_gate}')
+    frame_conf = conf.mean(axis=1)
+    gate = frame_conf > args.conf_gate
+    fallback = not gate.any()
+    if fallback:
+        # An empty median would be NaN and poison every downstream frame: take the camera's best frames instead.
+        if args.fallback_frac <= 0 or not frame_conf.max() > 0:
+            raise ValueError(f'no frame has mean 2D confidence above {args.conf_gate}')
+        k = min(len(frame_conf), max(5, int(round(args.fallback_frac * len(frame_conf)))))
+        gate = np.zeros(len(frame_conf), bool)
+        gate[np.argsort(-frame_conf, kind='stable')[:k]] = True
     betas = np.median(all_betas[gate], axis=0)
     out = _final_path(user, action, args.detector, camera)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     save_npz(out, betas=betas, n_frames_used=int(gate.sum()), n_frames=len(gate),
-             conf_gate=args.conf_gate, camera=camera, detector=np.array(args.detector))
-    return f'betas from {gate.sum()}/{len(gate)} frames'
+             conf_gate=args.conf_gate, camera=camera, detector=np.array(args.detector),
+             fallback=fallback, min_conf_used=float(frame_conf[gate].min()))
+    return (f'betas from {gate.sum()}/{len(gate)} frames'
+            + (f' -- FALLBACK: none above {args.conf_gate}, used the most confident (mean confidence >= '
+               f'{frame_conf[gate].min():.2f})' if fallback else ''))
 
 
 def main():
@@ -57,6 +69,9 @@ def main():
     ap.add_argument('--cameras', default=None, help='comma-separated subset; default every camera with betas')
     ap.add_argument('--subset', default=None, help='only the trials of this subset (pick_dev_subset.py JSON, or its name under OUT_DIR)')
     ap.add_argument('--conf-gate', type=float, default=_CONF_GATE)
+    ap.add_argument('--fallback-frac', type=float, default=0.10,
+                    help='a camera with no frame above --conf-gate uses this share of its most confident frames '
+                         '(default 0.10, at least 5 frames); 0 = fail such cameras, as before 2026-12-03')
     ap.add_argument('--force', action='store_true', help='redo cameras whose output already exists')
     ap.add_argument('--dry-run', action='store_true', help='list what would be run')
     args = ap.parse_args()
